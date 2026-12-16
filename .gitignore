@@ -1,15 +1,37 @@
+# Secrets & local environment
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+
+# Runtime data, Parquet recordings & SQLite WAL files
+data/
+*.parquet
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+logs/
+
+# Python environments & caches
 .venv/
 venv/
 __pycache__/
 *.py[cod]
-*.parquet
-*.db
-*.db-wal
-*.db-shm
-*.sqlite*
-data/
-logs/
+*$py.class
 .pytest_cache/
-.vscode/
+.mypy_cache/
+.ruff_cache/
 *.egg-info/
+dist/
+build/
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
