@@ -13,8 +13,8 @@ fees:
 
 recorder:
   output_dir: data/parquet
-  flush_interval_sec: 30.0
-  max_buffer_rows: 5000
+  flush_interval_sec: 300.0
+  max_buffer_rows: 25000
 
 latency_sim:
   min_latency_ms: 80
