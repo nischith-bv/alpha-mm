@@ -57,7 +57,7 @@ Keep `/public` and `/market` on **separate WebSocket connections** (legacy `/ws`
 - **Specific release dates:**
   `https://api.stlouisfed.org/fred/release/dates?release_id={ID}&api_key={FRED_API_KEY}&file_type=json&include_release_dates_with_no_data=true`
 - **Core release IDs (verify names via `fred/releases` on Night 3):**
-  `10` (CPI), `46` (PPI), `50` (Employment Situation), `53` (GDP), `17` (H.15 Selected Interest Rates).
+  `10` (CPI), `46` (PPI), `50` (Employment Situation), `53` (GDP), `18` (H.15 Selected Interest Rates).
 - **Timestamp caveat:** FRED returns release *dates*, not exact minute-level publish times. Map high-impact release IDs to known UTC publish times in `config/macro_events.yaml` (plus an optional static UTC FOMC list) and apply conservative blackout windows (e.g., 5–15 min pre/post release).
 - **v2 macro backtesting note:** Use ALFRED vintage/real-time parameters (`realtime_start`/`realtime_end`) if backtesting macro series (`CPIAUCSL`, `UNRATE`, `FEDFUNDS`) to avoid revision lookahead bias.
 
@@ -156,7 +156,7 @@ Computed on each quote cycle (e.g., 500ms–1s, throttled unless target quotes s
   - **Acceptance Criteria:** Runs cleanly for 10+ minutes on `SOLUSDT` & `SUIUSDT` with zero unhandled sequence gaps (and clean auto-resync on forced gap), prints live mid/spread/micro-price/OBI(L1/L5)/trade rate, and writes valid readable Parquet files.
 - **[x] Night 2 (Done):** `execution/paper_sim.py` (latency-injected cancel/replace queue, FIFO queue-ahead depletion respecting `is_buyer_maker`, print-through sweeps, post-only guard, and `AsyncPaperExecutionEngine` adapter), `core/interfaces.py` (`ExecutionEngine` updated with `on_book`, `cancel_all`, `get_position`), and `analytics/markouts.py` (exact Spread/Inventory/Fees P&L decomposition, +1s/+5s/+30s markouts, WAL-mode SQLite ledger).
   - **Verified:** 12/12 `pytest` unit tests passing (`test_orderbook.py`, `test_paper_sim.py`, `test_markouts.py`); local `.env` `FRED_API_KEY` verified live against `release_id=10` (Consumer Price Index).
-- **[ ] Night 3 (use Neon High for math/skew):** `signals/features.py`, `signals/alpha.py`, `strategy/quoter.py`, `signals/world_risk.py` (FRED API sidecar + `config/macro_events.yaml`), and `scripts/replay_backtest.py`.
+- **[x] Night 3 (Done) (use Neon High for math/skew):** `signals/features.py`, `signals/alpha.py`, `strategy/quoter.py`, `signals/world_risk.py` (FRED API sidecar + `config/macro_events.yaml`), and `scripts/replay_backtest.py`.
 - **[ ] Night 4 (use Auto mode):** `web/dashboard.py` (live L2 + quotes + markouts + FRED risk banner), `scripts/run_live_paper.py`, and AWS `c7g.large` / `c7i.large` (`ap-northeast-1`) deployment.
 
 ---
