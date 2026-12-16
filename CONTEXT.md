@@ -151,8 +151,8 @@ Computed on each quote cycle (e.g., 500ms–1s, throttled unless target quotes s
 ---
 
 ## 8. 4-Night Build Roadmap & Current Status
-- **[x] Day 1 (Done):** Architecture finalized, repo `alpha-mm` initialized with `.gitignore` and `CONTEXT.md`.
-- **[ ] Night 1 (NEXT — use Auto mode):** Scaffold `pyproject.toml`, `.env.example`, `config/default.yaml`, `core/events.py`, `core/interfaces.py`, `feeds/orderbook.py` (with unit tests for snapshot sync, `pu` gap resync, and `qty == 0` deletion), `feeds/binance_ws.py` (split `/public` + `/market`), `recorder/parquet_sink.py`, and `scripts/run_monitor.py`.
+- - **[x] Night 1 (Done):** Core contracts, sequence-verified L2 book, split `/public` + `/market` Binance WS feeds, rotating Parquet recorder, and `run_monitor.py` verified.
+  - **Verified:** 5/5 `pytest` unit tests passing, forced-gap auto-resync verified, 10-minute live run completed with 0 gaps (`SOLUSDT` ~1.85 bps 1-tick spread / ~5.7 tps; `SUIUSDT` ~1.93 bps 1-tick spread / ~2.1 tps; 11,074 book rows + 4,680 trade rows flushed cleanly).
   - **Acceptance Criteria:** Runs cleanly for 10+ minutes on `SOLUSDT` & `SUIUSDT` with zero unhandled sequence gaps (and clean auto-resync on forced gap), prints live mid/spread/micro-price/OBI(L1/L5)/trade rate, and writes valid readable Parquet files.
 - **[ ] Night 2 (use Neon High for design/bugs):** `execution/paper_sim.py` (latency + FIFO queue fills respecting `is_buyer_maker`) + `analytics/markouts.py` (SQLite ledger + 1s/5s/30s markouts + Spread vs. Inventory P&L).
 - **[ ] Night 3 (use Neon High for math/skew):** `signals/features.py`, `signals/alpha.py`, `strategy/quoter.py`, `signals/world_risk.py` (FRED API sidecar + `config/macro_events.yaml`), and `scripts/replay_backtest.py`.
