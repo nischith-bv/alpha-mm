@@ -9,4 +9,4 @@ __pycache__/
 data/
 logs/
 .pytest_cache/
-.vscode/
+.vscode/*.egg-info/

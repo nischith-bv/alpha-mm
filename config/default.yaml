@@ -1,0 +1,31 @@
+symbols:
+  - SOLUSDT
+  - SUIUSDT
+
+book:
+  depth_speed: 100ms
+  snapshot_limit: 1000
+  top_n_levels: 20
+
+fees:
+  maker_fee: 0.00020
+  taker_fee: 0.00050
+
+recorder:
+  output_dir: data/parquet
+  flush_interval_sec: 30.0
+  max_buffer_rows: 5000
+
+latency_sim:
+  min_latency_ms: 80
+  max_latency_ms: 150
+
+strategy:
+  quote_interval_ms: 500
+  min_requote_ticks: 1
+  gamma: 0.1
+  tau_sec: 60.0
+  spread_mult: 1.0
+  min_edge_bps: 1.0
+  max_inventory_usd: 500.0
+  max_drawdown_usd: 100.0
