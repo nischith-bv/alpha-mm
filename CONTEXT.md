@@ -15,7 +15,7 @@ Design principles:
 ## 2. Locked-In Stack & Decisions
 - **Repository:** `alpha-mm` (GitHub: `nischith-bv/alpha-mm`, branch `main`, `.gitignore` configured).
 - **Language / Runtime:** Python 3.11+ with `asyncio`.
-  - Core v1 packages: `websockets`, `aiohttp`, `numpy`, `pyarrow`, `pyyaml`, `python-dotenv`, `fastapi`, `uvicorn`, `pytest`.
+  - Core v1 packages: `websockets`, `aiohttp`, `numpy`, `pyarrow`, `pyyaml`, `python-dotenv`, `fastapi`, `uvicorn`, `pytest`, `httpx2`.
   - Offline calibration/training packages: `pandas`, `scikit-learn` (and optionally `lightgbm` / `onnxruntime` later).
 - **Venue (v1 Data & Paper):** Binance USD-M Futures (public market data, no API key required for read-only streams).
   - Baseline regular-tier fee constants (verify against current exchange schedule before any live test): `maker_fee = 0.00020` (0.020%), `taker_fee = 0.00050` (0.050%); optional BNB discount tier: 0.018% / 0.045%.
@@ -151,20 +151,21 @@ Computed on each quote cycle (e.g., 500ms–1s, throttled unless target quotes s
 ---
 
 ## 8. 4-Night Build Roadmap & Current Status
-- - **[x] Night 1 (Done):** Core contracts, sequence-verified L2 book, split `/public` + `/market` Binance WS feeds, rotating Parquet recorder, and `run_monitor.py` verified.
+- **[x] Night 1 (Done):** Core contracts, sequence-verified L2 book, split `/public` + `/market` Binance WS feeds, rotating Parquet recorder, and `run_monitor.py` verified.
   - **Verified:** 5/5 `pytest` unit tests passing, forced-gap auto-resync verified, 10-minute live run completed with 0 gaps (`SOLUSDT` ~1.85 bps 1-tick spread / ~5.7 tps; `SUIUSDT` ~1.93 bps 1-tick spread / ~2.1 tps; 11,074 book rows + 4,680 trade rows flushed cleanly).
-  - **Acceptance Criteria:** Runs cleanly for 10+ minutes on `SOLUSDT` & `SUIUSDT` with zero unhandled sequence gaps (and clean auto-resync on forced gap), prints live mid/spread/micro-price/OBI(L1/L5)/trade rate, and writes valid readable Parquet files.
 - **[x] Night 2 (Done):** `execution/paper_sim.py` (latency-injected cancel/replace queue, FIFO queue-ahead depletion respecting `is_buyer_maker`, print-through sweeps, post-only guard, and `AsyncPaperExecutionEngine` adapter), `core/interfaces.py` (`ExecutionEngine` updated with `on_book`, `cancel_all`, `get_position`), and `analytics/markouts.py` (exact Spread/Inventory/Fees P&L decomposition, +1s/+5s/+30s markouts, WAL-mode SQLite ledger).
   - **Verified:** 12/12 `pytest` unit tests passing (`test_orderbook.py`, `test_paper_sim.py`, `test_markouts.py`); local `.env` `FRED_API_KEY` verified live against `release_id=10` (Consumer Price Index).
-- **[x] Night 3 (Done) (use Neon High for math/skew):** `signals/features.py`, `signals/alpha.py`, `strategy/quoter.py`, `signals/world_risk.py` (FRED API sidecar + `config/macro_events.yaml`), and `scripts/replay_backtest.py`.
-- **[ ] Night 4 (use Auto mode):** `web/dashboard.py` (live L2 + quotes + markouts + FRED risk banner), `scripts/run_live_paper.py`, and AWS `c7g.large` / `c7i.large` (`ap-northeast-1`) deployment.
+- **[x] Night 3 (Done):** `signals/features.py`, `signals/alpha.py`, `strategy/quoter.py`, `signals/world_risk.py` (FRED API sidecar + `config/macro_events.yaml`), and `scripts/replay_backtest.py`.
+- **[x] Night 4 (Local Stack Done; EC2 Deploy Next):** `web/dashboard.py` (`TelemetryStore` + FastAPI/WebSocket live UI), `scripts/run_live_paper.py` (`LivePaperRunner` with `--mock` and full live pipeline wiring), and `tests/test_dashboard.py`.
+  - **Verified:** Dashboard & WS stream verified in `--mock` and live modes against Binance USD-M Futures (`SOLUSDT`/`SUIUSDT`) + live FRED schedule resolution; A-S + microstructure skew, FIFO queue fills, P&L split, and +1s/+5s/+30s markouts all reconciling live.
+  - **Remaining:** Push cleaned repo to `main` and deploy `systemd` service on AWS `ap-northeast-1` (`c7g.large` / `c7i.large`) for a 7-day continuous recording + live paper run.
 
 ---
 
-## 9. Offline Calibration Loop (After Night 3)
-1. Record 24–72h of live `SOLUSDT` + `SUIUSDT` L2 depth + trades into Parquet.
-2. Offline walk-forward split (e.g., fit Days 1–2, evaluate Day 3 out-of-sample): fit regularized linear model (Ridge) for `alpha_hat`, sweep `gamma`, spread fee-floor edge, and toxicity thresholds.
-3. Freeze weights and run 3–7 days of live paper forward validation (only rolling `sigma`, `kappa`, and feature normalization update online).
+## 9. 7-Day Live Paper Run & Offline Calibration Loop
+1. Run `run_live_paper.py` continuously for ~7 days on EC2 (`ap-northeast-1`), recording `SOLUSDT` + `SUIUSDT` top-20 L2 depth, `aggTrade`, and active `risk_mode` into daily Parquet files alongside the SQLite fill/markout ledger.
+2. Pull Parquet + SQLite data locally via `rsync` and run an offline walk-forward split (e.g., fit Days 1–4, evaluate Days 5–7 out-of-sample): fit regularized Ridge weights for `alpha_hat`, sweep `gamma`, `min_edge_bps`, and toxicity thresholds.
+3. Freeze calibrated weights and run a second 3–7 day forward paper validation window (updating only rolling `sigma`, `kappa`, and feature normalization online) before considering small-size live testing.
 
 ---
 
