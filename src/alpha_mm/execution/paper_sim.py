@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import heapq
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+from alpha_mm.core.events import BookSnapshot, FillEvent, TargetQuotes, TradeEvent
+
+logger = logging.getLogger(__name__)
+
+Side = Literal["BUY", "SELL"]
+NS_PER_MS = 1_000_000
+
+
+@dataclass(frozen=True)
+class PaperSimConfig:
+    """Configuration for the latency + FIFO queue-aware paper matching engine."""
+
+    maker_fee: float = 0.00020          # 0.020% Binance USD-M Futures regular tier
+    taker_fee: float = 0.00050          # 0.050% (unused while post_only=True)
+    latency_ms: float = 100.0           # One-way wire latency for place/cancel/replace
+    post_only: bool = True              # Reject orders that would cross the live book
+    queue_position_factor: float = 1.0  # 1.0 = pessimistic back of visible queue
+    cancel_shrink_queue: bool = True    # Clamp queue_ahead <= live book depth at level
+    price_eps: float = 1e-9
+    qty_eps: float = 1e-12
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PaperSimConfig:
+        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered)
+
+
+@dataclass
+class PaperOrder:
+    """Active resting limit order on the simulated exchange."""
+
+    order_id: str
+    symbol: str
+    side: Side
+    price: float
+    orig_qty: float
+    remaining_qty: float
+    queue_ahead: float
+    queue_ahead_start: float
+    risk_mode: str
+    ts_active_ns: int
+
+
+@dataclass
+class SymbolAccountState:
+    """Per-symbol simulated cash, inventory, and execution diagnostics."""
+
+    symbol: str
+    position: float = 0.0
+    cash: float = 0.0           # Net cash including paid fees
+    fees_paid: float = 0.0
+    fill_count: int = 0
+    post_only_rejects: int = 0
+    orders_placed: int = 0
+    orders_cancelled: int = 0
+
+    def mark_to_market_pnl(self, mid: float) -> float:
+        return self.cash + self.position * mid
+
+
+@dataclass(order=True)
+class _PendingAction:
+    """In-flight wire action (cancel or replace) ordered by arrival timestamp."""
+
+    effective_ns: int
+    seq: int
+    symbol: str = field(compare=False)
+    side: Side = field(compare=False)
+    target_px: float | None = field(compare=False)
+    target_qty: float = field(compare=False)
+    risk_mode: str = field(compare=False)
+
+
+class PaperExecutionEngine:
+    """Latency + FIFO queue-aware paper matching engine for two-sided market making.
+
+    All matching decisions are driven strictly by event timestamps (`ts_local_ns`),
+    enabling deterministic offline Parquet replay and live asyncio execution.
+    """
+
+    def __init__(
+        self,
+        config: PaperSimConfig | None = None,
+        on_fill: Callable[[FillEvent], None] | None = None,
+    ) -> None:
+        self.config = config or PaperSimConfig()
+        self._on_fill_cb = on_fill
+
+        self._latency_ns = int(round(self.config.latency_ms * NS_PER_MS))
+        self._order_seq = 0
+        self._action_seq = 0
+
+        self._latest_books: dict[str, BookSnapshot] = {}
+        self._active_orders: dict[str, dict[Side, PaperOrder | None]] = {}
+        self._accounts: dict[str, SymbolAccountState] = {}
+
+        # Min-heap of in-flight wire commands and latest desired state per (symbol, side)
+        self._pending_heap: list[_PendingAction] = []
+        self._latest_pending: dict[tuple[str, Side], _PendingAction] = {}
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def submit_quotes(self, quotes: TargetQuotes, risk_mode: str = "NORMAL") -> None:
+        """Schedule cancel/replace actions for bid and ask with wire latency."""
+        symbol = quotes.symbol
+        self._ensure_symbol(symbol)
+
+        self._schedule_side(
+            symbol=symbol,
+            side="BUY",
+            target_px=quotes.bid_px,
+            target_qty=quotes.bid_qty,
+            ts_local_ns=quotes.ts_local_ns,
+            risk_mode=risk_mode,
+        )
+        self._schedule_side(
+            symbol=symbol,
+            side="SELL",
+            target_px=quotes.ask_px,
+            target_qty=quotes.ask_qty,
+            ts_local_ns=quotes.ts_local_ns,
+            risk_mode=risk_mode,
+        )
+
+        # Immediately activate if latency_ms == 0
+        if self._latency_ns <= 0:
+            self._process_pending_actions(quotes.ts_local_ns)
+
+    def cancel_all(self, symbol: str, ts_local_ns: int, risk_mode: str = "NORMAL") -> None:
+        """Schedule wire-delayed cancels for both sides on a symbol."""
+        self._ensure_symbol(symbol)
+        self._schedule_side(symbol, "BUY", None, 0.0, ts_local_ns, risk_mode)
+        self._schedule_side(symbol, "SELL", None, 0.0, ts_local_ns, risk_mode)
+        if self._latency_ns <= 0:
+            self._process_pending_actions(ts_local_ns)
+
+    def on_book(self, snapshot: BookSnapshot) -> None:
+        """Update local book reference, activate matured orders, and clamp queue depth.
+
+        Does NOT produce naive touch-fills; fills occur exclusively on real trades.
+        """
+        symbol = snapshot.symbol
+        self._ensure_symbol(symbol)
+
+        # Activate any wire actions that arrived strictly before this snapshot
+        self._process_pending_actions(snapshot.ts_local_ns - 1)
+
+        self._latest_books[symbol] = snapshot
+
+        # Activate actions maturing exactly at this snapshot timestamp against fresh book
+        self._process_pending_actions(snapshot.ts_local_ns)
+
+        if self.config.cancel_shrink_queue:
+            self._clamp_queue_from_book(snapshot)
+
+    def on_trade(self, trade: TradeEvent) -> list[FillEvent]:
+        """Process a real exchange aggTrade against active resting orders."""
+        symbol = trade.symbol
+        self._ensure_symbol(symbol)
+
+        # Activate wire actions that reached the matching engine at or before trade time
+        self._process_pending_actions(trade.ts_local_ns)
+
+        if trade.qty <= self.config.qty_eps:
+            return []
+
+        fills: list[FillEvent] = []
+        orders = self._active_orders[symbol]
+
+        # Check resting BUY order:
+        #   - At-price: ONLY aggressive SELLS (is_buyer_maker=True) deplete bid queue.
+        #   - Strict print-through (trade.price < bid_px): market swept below our bid.
+        buy_order = orders["BUY"]
+        if buy_order is not None:
+            fill = self._match_buy_order(buy_order, trade)
+            if fill is not None:
+                fills.append(fill)
+
+        # Check resting SELL order:
+        #   - At-price: ONLY aggressive BUYS (is_buyer_maker=False) deplete ask queue.
+        #   - Strict print-through (trade.price > ask_px): market swept above our ask.
+        sell_order = orders["SELL"]
+        if sell_order is not None:
+            fill = self._match_sell_order(sell_order, trade)
+            if fill is not None:
+                fills.append(fill)
+
+        return fills
+
+    def advance_time(self, ts_local_ns: int) -> None:
+        """Flush matured wire actions up to ts_local_ns (useful in tests/replay)."""
+        self._process_pending_actions(ts_local_ns)
+
+    def get_position(self, symbol: str) -> float:
+        return self._ensure_symbol(symbol).position
+
+    def get_account_state(self, symbol: str) -> SymbolAccountState:
+        return self._ensure_symbol(symbol)
+
+    def get_active_orders(self, symbol: str) -> dict[Side, PaperOrder | None]:
+        self._ensure_symbol(symbol)
+        return dict(self._active_orders[symbol])
+
+    def pending_action_count(self) -> int:
+        return len(self._pending_heap)
+
+    # ------------------------------------------------------------------
+    # Internal scheduling & activation
+    # ------------------------------------------------------------------
+
+    def _ensure_symbol(self, symbol: str) -> SymbolAccountState:
+        if symbol not in self._accounts:
+            self._accounts[symbol] = SymbolAccountState(symbol=symbol)
+            self._active_orders[symbol] = {"BUY": None, "SELL": None}
+        return self._accounts[symbol]
+
+    def _schedule_side(
+        self,
+        symbol: str,
+        side: Side,
+        target_px: float | None,
+        target_qty: float,
+        ts_local_ns: int,
+        risk_mode: str,
+    ) -> None:
+        # Normalize non-positive quantity to cancel
+        norm_px: float | None = target_px if (target_px is not None and target_qty > self.config.qty_eps) else None
+        norm_qty: float = target_qty if norm_px is not None else 0.0
+
+        # Compare against latest in-flight target (if any), else currently resting order
+        key = (symbol, side)
+        pending = self._latest_pending.get(key)
+        if pending is not None:
+            ref_px = pending.target_px
+            ref_qty = pending.target_qty
+        else:
+            active = self._active_orders[symbol][side]
+            ref_px = active.price if active is not None else None
+            ref_qty = active.orig_qty if active is not None else 0.0
+
+        if self._same_quote(ref_px, ref_qty, norm_px, norm_qty):
+            return
+
+        self._action_seq += 1
+        action = _PendingAction(
+            effective_ns=ts_local_ns + self._latency_ns,
+            seq=self._action_seq,
+            symbol=symbol,
+            side=side,
+            target_px=norm_px,
+            target_qty=norm_qty,
+            risk_mode=risk_mode,
+        )
+        heapq.heappush(self._pending_heap, action)
+        self._latest_pending[key] = action
+
+    def _same_quote(
+        self,
+        px_a: float | None,
+        qty_a: float,
+        px_b: float | None,
+        qty_b: float,
+    ) -> bool:
+        if px_a is None and px_b is None:
+            return True
+        if px_a is None or px_b is None:
+            return False
+        return (
+            abs(px_a - px_b) <= self.config.price_eps
+            and abs(qty_a - qty_b) <= self.config.qty_eps
+        )
+
+    def _process_pending_actions(self, up_to_ns: int) -> None:
+        while self._pending_heap and self._pending_heap[0].effective_ns <= up_to_ns:
+            action = heapq.heappop(self._pending_heap)
+            key = (action.symbol, action.side)
+            if self._latest_pending.get(key) is action:
+                del self._latest_pending[key]
+            self._activate_action(action)
+
+    def _activate_action(self, action: _PendingAction) -> None:
+        account = self._ensure_symbol(action.symbol)
+        orders = self._active_orders[action.symbol]
+        existing = orders[action.side]
+
+        # Cancel existing resting order on this side first
+        if existing is not None:
+            orders[action.side] = None
+            account.orders_cancelled += 1
+
+        if action.target_px is None or action.target_qty <= self.config.qty_eps:
+            return
+
+        book = self._latest_books.get(action.symbol)
+
+        # Post-only check against live top-of-book at activation time
+        if self.config.post_only and book is not None:
+            if action.side == "BUY" and book.asks:
+                best_ask = book.asks[0][0]
+                if action.target_px >= best_ask - self.config.price_eps:
+                    account.post_only_rejects += 1
+                    logger.debug(
+                        "Post-only reject BUY %s @ %s (best_ask=%s)",
+                        action.symbol,
+                        action.target_px,
+                        best_ask,
+                    )
+                    return
+            elif action.side == "SELL" and book.bids:
+                best_bid = book.bids[0][0]
+                if action.target_px <= best_bid + self.config.price_eps:
+                    account.post_only_rejects += 1
+                    logger.debug(
+                        "Post-only reject SELL %s @ %s (best_bid=%s)",
+                        action.symbol,
+                        action.target_px,
+                        best_bid,
+                    )
+                    return
+
+        queue_ahead = self._estimate_initial_queue(action.side, action.target_px, book)
+
+        self._order_seq += 1
+        order = PaperOrder(
+            order_id=f"paper-{action.symbol}-{self._order_seq}",
+            symbol=action.symbol,
+            side=action.side,
+            price=action.target_px,
+            orig_qty=action.target_qty,
+            remaining_qty=action.target_qty,
+            queue_ahead=queue_ahead,
+            queue_ahead_start=queue_ahead,
+            risk_mode=action.risk_mode,
+            ts_active_ns=action.effective_ns,
+        )
+        orders[action.side] = order
+        account.orders_placed += 1
+
+    def _estimate_initial_queue(
+        self,
+        side: Side,
+        price: float,
+        book: BookSnapshot | None,
+    ) -> float:
+        if book is None:
+            return 0.0
+
+        levels = book.bids if side == "BUY" else book.asks
+        if not levels:
+            return 0.0
+
+        for lvl_px, lvl_qty in levels:
+            if abs(lvl_px - price) <= self.config.price_eps:
+                return max(0.0, lvl_qty * self.config.queue_position_factor)
+
+        # If quoting deeper than the captured top-N snapshot, conservatively assume
+        # at least the deepest visible level's size is ahead of us.
+        deepest_px, deepest_qty = levels[-1]
+        if side == "BUY" and price < deepest_px - self.config.price_eps:
+            return max(0.0, deepest_qty * self.config.queue_position_factor)
+        if side == "SELL" and price > deepest_px + self.config.price_eps:
+            return max(0.0, deepest_qty * self.config.queue_position_factor)
+
+        # New price level inside the spread or between existing levels -> front of queue
+        return 0.0
+
+    def _clamp_queue_from_book(self, snapshot: BookSnapshot) -> None:
+        orders = self._active_orders[snapshot.symbol]
+
+        buy = orders["BUY"]
+        if buy is not None and snapshot.bids:
+            for lvl_px, lvl_qty in snapshot.bids:
+                if abs(lvl_px - buy.price) <= self.config.price_eps:
+                    buy.queue_ahead = min(buy.queue_ahead, max(0.0, lvl_qty))
+                    break
+
+        sell = orders["SELL"]
+        if sell is not None and snapshot.asks:
+            for lvl_px, lvl_qty in snapshot.asks:
+                if abs(lvl_px - sell.price) <= self.config.price_eps:
+                    sell.queue_ahead = min(sell.queue_ahead, max(0.0, lvl_qty))
+                    break
+
+    # ------------------------------------------------------------------
+    # FIFO matching & accounting
+    # ------------------------------------------------------------------
+
+    def _match_buy_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
+        eps = self.config.price_eps
+
+        # Case 1: Strict print-through below our resting bid -> full sweep at limit price
+        if trade.price < order.price - eps:
+            order.queue_ahead = 0.0
+            return self._record_fill(order, order.remaining_qty, trade)
+
+        # Case 2: Print at our bid -> only aggressive SELLS (is_buyer_maker=True) hit bids
+        if abs(trade.price - order.price) <= eps and trade.is_buyer_maker:
+            return self._deplete_and_fill(order, trade)
+
+        return None
+
+    def _match_sell_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
+        eps = self.config.price_eps
+
+        # Case 1: Strict print-through above our resting ask -> full sweep at limit price
+        if trade.price > order.price + eps:
+            order.queue_ahead = 0.0
+            return self._record_fill(order, order.remaining_qty, trade)
+
+        # Case 2: Print at our ask -> only aggressive BUYS (is_buyer_maker=False) lift asks
+        if abs(trade.price - order.price) <= eps and not trade.is_buyer_maker:
+            return self._deplete_and_fill(order, trade)
+
+        return None
+
+    def _deplete_and_fill(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
+        if trade.qty <= order.queue_ahead + self.config.qty_eps:
+            order.queue_ahead = max(0.0, order.queue_ahead - trade.qty)
+            return None
+
+        excess = trade.qty - order.queue_ahead
+        order.queue_ahead = 0.0
+        fill_qty = min(order.remaining_qty, excess)
+        if fill_qty <= self.config.qty_eps:
+            return None
+
+        return self._record_fill(order, fill_qty, trade)
+
+    def _record_fill(
+        self,
+        order: PaperOrder,
+        fill_qty: float,
+        trade: TradeEvent,
+    ) -> FillEvent:
+        account = self._accounts[order.symbol]
+        notional = order.price * fill_qty
+        fee = notional * self.config.maker_fee
+
+        if order.side == "BUY":
+            account.position += fill_qty
+            account.cash -= notional + fee
+        else:
+            account.position -= fill_qty
+            account.cash += notional - fee
+
+        account.fees_paid += fee
+        account.fill_count += 1
+
+        order.remaining_qty = max(0.0, order.remaining_qty - fill_qty)
+        if order.remaining_qty <= self.config.qty_eps:
+            self._active_orders[order.symbol][order.side] = None
+
+        book = self._latest_books.get(order.symbol)
+        mid_at_fill = book.mid if (book is not None and book.mid > 0.0) else trade.price
+
+        fill = FillEvent(
+            symbol=order.symbol,
+            order_id=order.order_id,
+            side=order.side,
+            price=order.price,
+            qty=fill_qty,
+            fee=fee,
+            mid_at_fill=mid_at_fill,
+            queue_ahead_start=order.queue_ahead_start,
+            risk_mode=order.risk_mode,
+            ts_fill_ns=trade.ts_local_ns,
+        )
+
+        if self._on_fill_cb is not None:
+            self._on_fill_cb(fill)
+
+        return fill
+
+class AsyncPaperExecutionEngine:
+    """Async ExecutionEngine adapter over PaperExecutionEngine for live asyncio loops.
+
+    Keeps PaperExecutionEngine synchronous for fast offline Parquet replay while
+    conforming strictly to the async ExecutionEngine protocol.
+    """
+
+    def __init__(
+        self,
+        config: PaperSimConfig | None = None,
+        on_fill: Callable[[FillEvent], None] | None = None,
+        engine: PaperExecutionEngine | None = None,
+    ) -> None:
+        self._engine = (
+            engine
+            if engine is not None
+            else PaperExecutionEngine(config=config, on_fill=on_fill)
+        )
+        self._last_book_key: dict[str, tuple[int, int]] = {}
+
+    @property
+    def engine(self) -> PaperExecutionEngine:
+        return self._engine
+
+    async def on_book(self, book: BookSnapshot) -> None:
+        self._ingest_book_if_newer(book)
+
+    async def submit_quotes(
+        self,
+        quotes: TargetQuotes,
+        book: BookSnapshot,
+        risk_mode: str = "NORMAL",
+    ) -> list[FillEvent]:
+        self._ingest_book_if_newer(book)
+        self._engine.submit_quotes(quotes, risk_mode=risk_mode)
+        return []
+
+    async def on_trade(
+        self,
+        trade: TradeEvent,
+        book: BookSnapshot | None = None,
+    ) -> list[FillEvent]:
+        if book is not None:
+            self._ingest_book_if_newer(book)
+        return self._engine.on_trade(trade)
+
+    async def cancel_all(
+        self,
+        symbol: str,
+        ts_local_ns: int,
+        risk_mode: str = "NORMAL",
+    ) -> None:
+        self._engine.cancel_all(symbol, ts_local_ns=ts_local_ns, risk_mode=risk_mode)
+
+    def get_position(self, symbol: str) -> float:
+        return self._engine.get_position(symbol)
+
+    def get_account_state(self, symbol: str) -> SymbolAccountState:
+        return self._engine.get_account_state(symbol)
+
+    def get_active_orders(self, symbol: str) -> dict[Side, PaperOrder | None]:
+        return self._engine.get_active_orders(symbol)
+
+    def _ingest_book_if_newer(self, book: BookSnapshot) -> None:
+        key = (book.ts_local_ns, book.last_update_id)
+        prev = self._last_book_key.get(book.symbol)
+        if prev is None or key > prev:
+            self._last_book_key[book.symbol] = key
+            self._engine.on_book(book)
