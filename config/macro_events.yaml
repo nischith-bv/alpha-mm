@@ -1,0 +1,103 @@
+# Macro catalyst schedule & blackout windows for signals/world_risk.py
+poll_interval_sec: 3600          # Poll FRED once/hour (well under 120 req/min)
+clock_tick_sec: 5                # Local in-memory state refresh cadence
+request_timeout_sec: 10
+lookahead_days: 30
+
+# Default multipliers by risk_mode
+modes:
+  NORMAL:
+    spread_mult: 1.0
+    size_mult: 1.0
+    macro_prior_bps: 0.0
+  CAUTION:
+    spread_mult: 1.5
+    size_mult: 0.5
+    macro_prior_bps: 0.0
+  DEFENSIVE:
+    spread_mult: 2.5
+    size_mult: 0.25              # Set to 0.0 to pull all quotes during blackout
+    macro_prior_bps: 0.0
+
+# FRED scheduled economic releases (verify IDs via `--verify-releases`)
+fred_releases:
+  - release_id: 10
+    name: "US CPI"
+    timezone: "America/New_York"
+    publish_time: "08:30"
+    pre_caution_min: 45
+    pre_defensive_min: 10
+    post_defensive_min: 15
+    post_caution_min: 30
+    defensive_size_mult: 0.0     # Pull quotes around Tier-1 CPI print
+
+  - release_id: 46
+    name: "US PPI"
+    timezone: "America/New_York"
+    publish_time: "08:30"
+    pre_caution_min: 30
+    pre_defensive_min: 5
+    post_defensive_min: 10
+    post_caution_min: 20
+
+  - release_id: 50
+    name: "US Employment Situation (NFP)"
+    timezone: "America/New_York"
+    publish_time: "08:30"
+    pre_caution_min: 45
+    pre_defensive_min: 10
+    post_defensive_min: 15
+    post_caution_min: 30
+    defensive_size_mult: 0.0     # Pull quotes around Tier-1 NFP print
+
+  - release_id: 53
+    name: "US GDP"
+    timezone: "America/New_York"
+    publish_time: "08:30"
+    pre_caution_min: 30
+    pre_defensive_min: 5
+    post_defensive_min: 10
+    post_caution_min: 20
+
+  - release_id: 17
+    name: "H.15 Selected Interest Rates"
+    timezone: "America/New_York"
+    publish_time: "16:15"
+    pre_caution_min: 15
+    pre_defensive_min: 5
+    post_defensive_min: 5
+    post_caution_min: 15
+  
+  - release_id: 18
+    name: "H.15 Selected Interest Rates"
+    timezone: "America/New_York"
+    publish_time: "16:15"
+    pre_caution_min: 15
+    pre_defensive_min: 5
+    post_defensive_min: 5
+    post_caution_min: 15
+
+# Static FOMC rate decision UTC timestamps (2:00 PM ET -> 19:00 UTC EST / 18:00 UTC EDT)
+# Verify scheduled Federal Reserve calendar dates before live deployment.
+static_events_utc:
+  - name: "FOMC Rate Decision"
+    utc: "2026-12-09T19:00:00Z"
+    pre_caution_min: 60
+    pre_defensive_min: 15
+    post_defensive_min: 30
+    post_caution_min: 60
+    defensive_size_mult: 0.0
+  - name: "FOMC Rate Decision"
+    utc: "2027-01-27T19:00:00Z"
+    pre_caution_min: 60
+    pre_defensive_min: 15
+    post_defensive_min: 30
+    post_caution_min: 60
+    defensive_size_mult: 0.0
+  - name: "FOMC Rate Decision"
+    utc: "2027-03-17T18:00:00Z"
+    pre_caution_min: 60
+    pre_defensive_min: 15
+    post_defensive_min: 30
+    post_caution_min: 60
+    defensive_size_mult: 0.0
