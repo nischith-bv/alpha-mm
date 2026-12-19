@@ -94,6 +94,8 @@ class WorldRiskMonitor:
             },
         )
         self._events: list[ScheduledMacroEvent] = self._load_static_events()
+        self.last_successful_refresh: float | None = None
+        self.data_status: str = "STATIC_ONLY" if not self.api_key else "NOT_YET_REFRESHED"
         self._state: MacroRiskState = default_normal_state("WorldRiskMonitor initialized")
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
@@ -228,6 +230,7 @@ class WorldRiskMonitor:
         static_events = self._load_static_events()
         if not self.api_key:
             logger.warning("FRED_API_KEY not set; using static macro events only.")
+            self.data_status = "STATIC_ONLY"
             self._events = static_events
             self._state = self.evaluate()
             return len(self._events)
@@ -257,14 +260,14 @@ class WorldRiskMonitor:
                 try:
                     async with client.get(FRED_RELEASE_DATES_URL, params=params) as resp:
                         if resp.status != 200:
-                            logger.warning(
-                                "FRED release_id=%d returned HTTP %d", release_id, resp.status
-                            )
-                            continue
+                            raise RuntimeError(f"FRED release_id={release_id} returned HTTP {resp.status}")
                         payload = await resp.json()
+                        if not isinstance(payload.get("release_dates"), list):
+                            raise RuntimeError(f"FRED response missing release_dates for release_id={release_id}")
                 except Exception as exc:
-                    logger.warning("FRED fetch failed for release_id=%d: %s", release_id, exc)
-                    continue
+                    self.data_status = "DEGRADED_LAST_KNOWN_GOOD" if self.last_successful_refresh else "UNAVAILABLE"
+                    logger.warning("FRED refresh incomplete for release_id=%d; preserving prior schedule: %s", release_id, exc)
+                    raise RuntimeError(f"FRED refresh failed for release_id={release_id}; prior schedule preserved") from exc
 
                 for row in payload.get("release_dates", []):
                     raw_d = row.get("date")
@@ -305,6 +308,8 @@ class WorldRiskMonitor:
 
         merged = sorted(static_events + fetched, key=lambda e: e.event_utc)
         self._events = merged
+        self.last_successful_refresh = time.time()
+        self.data_status = "OK"
         self._state = self.evaluate()
         logger.info(
             "WorldRiskMonitor refreshed %d scheduled macro events (mode=%s, next=%s)",

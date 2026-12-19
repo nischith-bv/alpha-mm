@@ -36,7 +36,9 @@ def _iso_or_none(val: Any) -> str | None:
 class SymbolMetrics:
     """Mutable per-symbol telemetry snapshot pushed to the dashboard."""
 
+    
     symbol: str
+    feed_status: str = "STARTING"
     book: dict[str, Any] | None = None
     signal: dict[str, Any] | None = None
     quotes: dict[str, Any] | None = None
@@ -66,6 +68,10 @@ class TelemetryStore:
             s.upper(): SymbolMetrics(symbol=s.upper()) for s in (symbols or [])
         }
         self._fills: deque[dict[str, Any]] = deque(maxlen=max_fills)
+        self._portfolio_risk: dict[str, Any] = {
+            "kill_switch_tripped": False, "peak_pnl": 0.0,
+            "drawdown": 0.0, "max_drawdown": 0.0,
+        }
         self._macro_risk: dict[str, Any] = {
             "risk_mode": "NORMAL",
             "spread_mult": 1.0,
@@ -82,6 +88,10 @@ class TelemetryStore:
         if key not in self._symbols:
             self._symbols[key] = SymbolMetrics(symbol=key)
         return self._symbols[key]
+
+    def update_feed_status(self, symbol: str, status: str) -> None:
+        """Update the combined market-feed health for a symbol."""
+        self._ensure_symbol(symbol).feed_status = status.upper()
 
     def update_book(self, snap: BookSnapshot, depth_levels: int = 10) -> None:
         m = self._ensure_symbol(snap.symbol)
@@ -140,6 +150,14 @@ class TelemetryStore:
             "next_event_utc": _iso_or_none(state.next_event_utc),
             "reason": state.reason,
             "updated_ts": state.updated_ts,
+        }
+
+    def update_portfolio_risk(
+        self, *, tripped: bool, peak_pnl: float, drawdown: float, max_drawdown: float
+    ) -> None:
+        self._portfolio_risk = {
+            "kill_switch_tripped": tripped, "peak_pnl": peak_pnl,
+            "drawdown": drawdown, "max_drawdown": max_drawdown,
         }
 
     def update_pnl(
@@ -206,6 +224,7 @@ class TelemetryStore:
             "server_ts": time.time(),
             "uptime_s": round(time.time() - self._start_ts, 1),
             "macro_risk": self._macro_risk,
+            "portfolio_risk": self._portfolio_risk,
             "symbols": {k: asdict(v) for k, v in self._symbols.items()},
             "recent_fills": list(self._fills)[:50],
         }
@@ -220,7 +239,6 @@ def create_dashboard_app(
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         return HTMLResponse(content=DASHBOARD_HTML)
-
     @app.get("/health", response_class=JSONResponse)
     async def health() -> JSONResponse:
         payload = store.to_payload()
@@ -230,9 +248,12 @@ def create_dashboard_app(
                 "uptime_s": payload["uptime_s"],
                 "risk_mode": payload["macro_risk"]["risk_mode"],
                 "symbols": list(payload["symbols"].keys()),
+                "feed_status": {
+                    symbol: metrics["feed_status"]
+                    for symbol, metrics in payload["symbols"].items()
+                },
             }
         )
-
     @app.get("/api/state", response_class=JSONResponse)
     async def api_state() -> JSONResponse:
         return JSONResponse(store.to_payload())
@@ -342,6 +363,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
+  <div class="card" id="portfolioRisk" style="margin-bottom:12px;">Portfolio drawdown: --</div>
   <div id="macroBanner" class="banner NORMAL">
     <div>
       <span id="riskBadge" class="badge NORMAL">NORMAL</span>
@@ -497,6 +519,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   function render(data) {
     lastPayload = data;
+    const risk = data.portfolio_risk || {};
+    const riskEl = document.getElementById("portfolioRisk");
+    riskEl.textContent = `Portfolio drawdown: ${fmtUsd(risk.drawdown)} / ${fmtUsd(risk.max_drawdown)} | Peak: ${fmtUsd(risk.peak_pnl)} | ${risk.kill_switch_tripped ? "TRIPPED" : "Monitoring"}`;
+    riskEl.className = "card" + (risk.kill_switch_tripped ? " neg" : "");
     document.getElementById("uptime").textContent = `${data.uptime_s}s`;
 
     // Macro banner

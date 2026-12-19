@@ -19,6 +19,8 @@ recorder:
 latency_sim:
   min_latency_ms: 80
   max_latency_ms: 150
+  random_seed: 7
+  cancel_shrink_queue: false
 
 
 

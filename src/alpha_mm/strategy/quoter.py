@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
 
 from alpha_mm.core.events import BookSnapshot, MacroRiskState, SignalState, TargetQuotes
+from alpha_mm.core.quote_edge import edge_price_bounds, meets_side_edge
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,8 @@ class QuoterConfig:
     max_drawdown_usd: float = 150.0
     min_requote_ticks: int = 1
     max_quote_age_ms: int = 1_000
+    enforce_side_edge: bool = True
+    inventory_skew_bps_at_limit: float | None = None
     symbols: dict[str, SymbolSpec] = field(
         default_factory=lambda: {
             "SOLUSDT": SymbolSpec(tick_size=0.01, step_size=0.01, min_qty=0.01),
@@ -70,7 +73,11 @@ class AvellanedaStoikovQuoter:
 
     def __init__(self, config: QuoterConfig | None = None) -> None:
         self.cfg = config or QuoterConfig()
+        skew = self.cfg.inventory_skew_bps_at_limit
+        if skew is not None and (not math.isfinite(skew) or skew < 0 or self.cfg.max_notional_usd <= 0):
+            raise ValueError("Inventory skew requires a finite nonnegative value and positive limit")
         self._peak_pnl: float = 0.0
+        self._drawdown: float = 0.0
         self._kill_switch_tripped: bool = False
         self._last_quotes: dict[str, TargetQuotes] = {}
 
@@ -78,9 +85,29 @@ class AvellanedaStoikovQuoter:
     def kill_switch_tripped(self) -> bool:
         return self._kill_switch_tripped
 
+    @property
+    def peak_pnl(self) -> float:
+        return self._peak_pnl
+
+    @property
+    def drawdown(self) -> float:
+        return self._drawdown
+
+    def check_drawdown(self, total_pnl: float) -> bool:
+        """Update the shared portfolio high-water mark and latch on breach."""
+        if not math.isfinite(total_pnl):
+            self._kill_switch_tripped = True
+            return True
+        self._peak_pnl = max(self._peak_pnl, total_pnl)
+        self._drawdown = self._peak_pnl - total_pnl
+        if self._drawdown >= self.cfg.max_drawdown_usd:
+            self._kill_switch_tripped = True
+        return self._kill_switch_tripped
+
     def reset_kill_switch(self, current_pnl: float = 0.0) -> None:
         self._kill_switch_tripped = False
         self._peak_pnl = current_pnl
+        self._drawdown = 0.0
 
     def _get_spec(self, symbol: str) -> SymbolSpec:
         spec = self.cfg.symbols.get(symbol)
@@ -101,18 +128,29 @@ class AvellanedaStoikovQuoter:
         s_t = book.mid
         best_bid = book.bids[0][0] if book.bids else 0.0
         best_ask = book.asks[0][0] if book.asks else 0.0
+        if not all(math.isfinite(x) and x > 0 for x in (s_t, best_bid, best_ask)) or best_bid >= best_ask:
+            return TargetQuotes(book.symbol, book.ts_local_ns, None, None, 0, 0, 0, "INVALID_BOOK")
+        if not all(math.isfinite(x) for x in (
+            signal.alpha_hat, signal.sigma, signal.kappa, macro.macro_prior_bps,
+            macro.spread_mult, macro.size_mult, position,
+        )):
+            return TargetQuotes(book.symbol, book.ts_local_ns, None, None, 0, 0, s_t, "INVALID_SIGNAL")
 
         # 1. Reservation Price (r_t)
         alpha_macro = s_t * macro.macro_prior_bps * 1e-4
         gamma = max(self.cfg.gamma, 1e-9)
         sigma_sq_tau = (signal.sigma ** 2) * self.cfg.tau_sec
-        r_t = (s_t + signal.alpha_hat + alpha_macro) - position * gamma * sigma_sq_tau
+        if self.cfg.inventory_skew_bps_at_limit is None:
+            inventory_skew = position * gamma * sigma_sq_tau
+        else:
+            max_base = self.cfg.max_notional_usd / s_t
+            inventory_skew = (
+                s_t * self.cfg.inventory_skew_bps_at_limit * 1e-4 * position / max_base
+            )
+        r_t = s_t + signal.alpha_hat + alpha_macro - inventory_skew
 
         # 2. Drawdown kill-switch check
-        if total_pnl > self._peak_pnl:
-            self._peak_pnl = total_pnl
-        if (self._peak_pnl - total_pnl) >= self.cfg.max_drawdown_usd:
-            self._kill_switch_tripped = True
+        self.check_drawdown(total_pnl)
 
         if self._kill_switch_tripped:
             return TargetQuotes(
@@ -165,6 +203,13 @@ class AvellanedaStoikovQuoter:
         # 5. Tick rounding
         bid_px: float | None = round_down_tick(r_t - 0.5 * delta_total, spec.tick_size)
         ask_px: float | None = round_up_tick(r_t + 0.5 * delta_total, spec.tick_size)
+
+        # Reservation skew can move one side inside the fee floor. Bound each
+        # side independently against the current mid, after its own maker fee.
+        if self.cfg.enforce_side_edge:
+            max_bid, min_ask = edge_price_bounds(s_t, self.cfg.maker_fee, self.cfg.min_edge_bps)
+            bid_px = min(bid_px, round_down_tick(max_bid, spec.tick_size))
+            ask_px = max(ask_px, round_up_tick(min_ask, spec.tick_size))
 
         # 6. Post-only guard: never cross opposite best quote
         max_passive_bid = round_down_tick(best_ask - spec.tick_size, spec.tick_size)
@@ -249,6 +294,12 @@ class AvellanedaStoikovQuoter:
             return True
         if prev.ask_px is not None and prev.ask_px <= best_bid:
             return True
+        if self.cfg.enforce_side_edge and math.isfinite(book.mid) and book.mid > 0:
+            max_bid, min_ask = edge_price_bounds(book.mid, self.cfg.maker_fee, self.cfg.min_edge_bps)
+            if prev.bid_px is not None and not meets_side_edge(prev.bid_px, max_bid, buy=True, mid=book.mid):
+                return True
+            if prev.ask_px is not None and not meets_side_edge(prev.ask_px, min_ask, buy=False, mid=book.mid):
+                return True
 
         # Tick-shift threshold check
         spec = self._get_spec(new_quote.symbol)

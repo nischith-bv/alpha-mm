@@ -60,7 +60,7 @@ fred_releases:
     post_caution_min: 20
 
   - release_id: 17
-    name: "H.15 Selected Interest Rates"
+    name: "H.10 Foreign Exchange Rates"
     timezone: "America/New_York"
     publish_time: "16:15"
     pre_caution_min: 15

@@ -41,8 +41,10 @@ def _build_dataclass(cls: type[T], data: dict[str, Any] | None) -> T:
     if not data:
         return cls()
     valid = {f.name for f in dataclasses.fields(cls)}  # type: ignore[arg-type]
-    filtered = {k: v for k, v in data.items() if k in valid}
-    return cls(**filtered)
+    unknown = sorted(set(data) - valid)
+    if unknown:
+        raise ValueError(f"Unknown {cls.__name__} configuration keys: {', '.join(unknown)}")
+    return cls(**data)
 
 
 def _call_or_value(obj: Any, attr: str, default: Any = 0.0) -> Any:
@@ -80,10 +82,15 @@ class LivePaperRunner:
         self.stop_event = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._last_books: dict[str, BookSnapshot] = {}
+        self._feed_components: dict[str, dict[str, str]] = {
+            sym: {"depth": "CONNECTING", "trade": "CONNECTING"}
+            for sym in self.symbols
+        }
         self._last_snapshot_ns: dict[str, int] = {s: 0 for s in self.symbols}
         self._snapshot_interval_ns = 10_000_000_000  # 10s SQLite equity snapshots
         self._last_macro_eval_s = 0.0
         self._cached_macro: MacroRiskState | None = None
+        self._drawdown_cancels_sent = False
 
         # Live runtime components
         self.recorder: Any = None
@@ -93,7 +100,54 @@ class LivePaperRunner:
         self.quoter: Any = None
         self.exec_engine: Any = None
         self.markouts: Any = None
+    async def _on_feed_status(
+        self,
+        symbol: str,
+        component: str,
+        status: str,
+    ) -> None:
+        sym = symbol.upper()
+        component = component.lower()
+        status = status.upper()
 
+
+        if sym not in self._feed_components:
+            return
+        if component not in ("depth", "trade"):
+            return
+
+        previous_component = self._feed_components[sym][component]
+        previous_combined = self.store.to_payload()["symbols"][sym]["feed_status"]
+
+        self._feed_components[sym][component] = status
+
+        components = self._feed_components[sym]
+
+        if components["depth"] == "DISCONNECTED" or components["trade"] == "DISCONNECTED":
+            combined = "DISCONNECTED"
+        elif components["depth"] == "RESYNCING":
+            combined = "RESYNCING"
+        elif components["depth"] == "SYNCED" and components["trade"] == "CONNECTED":
+            combined = "SYNCED"
+        else:
+            combined = "CONNECTING"
+
+        self.store.update_feed_status(sym, combined)
+
+        if combined != "SYNCED":
+            self._last_books.pop(sym, None)
+
+            if self.exec_engine is not None:
+                self.exec_engine.emergency_cancel(sym)
+
+        if previous_component != status or previous_combined != combined:
+            log.info(
+                "Feed health %s: depth=%s trade=%s combined=%s",
+                sym,
+                components["depth"],
+                components["trade"],
+                combined,
+            )
     def _current_macro_state(self) -> MacroRiskState:
         if self.world_risk is not None:
             now = time.monotonic()
@@ -145,7 +199,6 @@ class LivePaperRunner:
             parsed_specs: dict[str, SymbolSpec] = {}
             for sym, spec_dict in strat_raw["symbols"].items():
                 payload = dict(spec_dict or {})
-                payload.setdefault("symbol", sym.upper())
                 parsed_specs[sym.upper()] = _build_dataclass(SymbolSpec, payload)
             strat_raw["symbols"] = parsed_specs
         quoter_cfg = _build_dataclass(QuoterConfig, strat_raw)
@@ -153,10 +206,14 @@ class LivePaperRunner:
 
         # 4. Latency + FIFO queue-aware paper simulator
         paper_dict = {
-            **self.cfg,
             **self.cfg.get("fees", {}),
             **self.cfg.get("latency_sim", {}),
         }
+        paper_fields = {f.name for f in dataclasses.fields(PaperSimConfig)}
+        paper_dict.update({k: v for k, v in self.cfg.items() if k in paper_fields})
+        # Use the same per-symbol limit as the quoter.
+        paper_dict["max_position_notional_usd"] = quoter_cfg.max_notional_usd
+        paper_dict["min_edge_bps"] = quoter_cfg.min_edge_bps if quoter_cfg.enforce_side_edge else None
         paper_cfg = PaperSimConfig.from_dict(paper_dict)
         self.exec_engine = AsyncPaperExecutionEngine(config=paper_cfg)
 
@@ -167,14 +224,16 @@ class LivePaperRunner:
 
         # 6. FRED macro risk sidecar
         fred_key = os.getenv("FRED_API_KEY", "").strip()
-        if fred_key and self.macro_cfg_path.exists():
+        if self.macro_cfg_path.exists():
             self.world_risk = WorldRiskMonitor(
                 config_path=self.macro_cfg_path,
-                api_key=fred_key,
+                api_key=fred_key or None,
             )
+            if not fred_key:
+                log.warning("FRED_API_KEY missing; using configured static macro events only.")
         else:
             log.warning(
-                "FRED_API_KEY missing or %s absent; running with NORMAL macro gate.",
+                "Macro config %s absent; running with NORMAL macro gate.",
                 self.macro_cfg_path,
             )
 
@@ -184,6 +243,7 @@ class LivePaperRunner:
             symbols=self.symbols,
             on_book=self._on_book,
             on_trade=self._on_trade,
+            on_status=self._on_feed_status,
             depth_speed=str(book_cfg.get("depth_speed", "100ms")),
             snapshot_limit=int(book_cfg.get("snapshot_limit", 1000)),
             top_n=int(book_cfg.get("top_n_levels", 20)),
@@ -195,6 +255,27 @@ class LivePaperRunner:
             st = self.markouts.get_pnl_state(sym)
             total += float(_call_or_value(st, "mtm_pnl", 0.0))
         return total
+
+    async def _check_portfolio_drawdown(self, ts_local_ns: int) -> bool:
+        """Latch and send cancels for every symbol on a portfolio breach."""
+        tripped = self.quoter.check_drawdown(self._portfolio_mtm_pnl())
+        self.store.update_portfolio_risk(
+            tripped=tripped, peak_pnl=self.quoter.peak_pnl,
+            drawdown=self.quoter.drawdown, max_drawdown=self.quoter.cfg.max_drawdown_usd,
+        )
+        if tripped and not self._drawdown_cancels_sent:
+            log.warning("Portfolio drawdown switch tripped; cancelling all paper quotes")
+            for sym in self.symbols:
+                await self.exec_engine.cancel_all(sym, ts_local_ns, risk_mode="DRAWDOWN")
+                book = self._last_books.get(sym)
+                self.store.update_quotes(TargetQuotes(
+                    symbol=sym, ts_local_ns=ts_local_ns, bid_px=None, ask_px=None,
+                    bid_qty=0.0, ask_qty=0.0,
+                    reservation_px=book.mid if book else 0.0,
+                    reason="KILL_SWITCH_DRAWDOWN",
+                ))
+            self._drawdown_cancels_sent = True
+        return tripped
 
     def _handle_fills(self, fills: list[FillEvent]) -> None:
         for fill in fills:
@@ -210,9 +291,18 @@ class LivePaperRunner:
                 fill.fee,
                 fill.risk_mode,
             )
-
     async def _on_book(self, snap: BookSnapshot) -> None:
         sym = snap.symbol.upper()
+
+        if self._feed_components.get(sym, {}).get("depth") != "SYNCED":
+            return
+
+        if self.ws_feed is None or not self.ws_feed.books[sym].synced:
+            return
+
+        if self._feed_components.get(sym, {}).get("trade") != "CONNECTED":
+            return
+
         self._last_books[sym] = snap
         macro = self._current_macro_state()
 
@@ -224,6 +314,7 @@ class LivePaperRunner:
 
         await self.exec_engine.on_book(snap)
         self.markouts.on_book(snap)
+        tripped = await self._check_portfolio_drawdown(snap.ts_local_ns)
 
         # Update microstructure features + alpha signal
         sig: SignalState = self.alpha_model.on_book(snap)
@@ -232,7 +323,7 @@ class LivePaperRunner:
         # Throttled quoting via AvellanedaStoikovQuoter.on_tick
         pos = float(self.exec_engine.get_position(sym))
         total_pnl = self._portfolio_mtm_pnl()
-        quotes: TargetQuotes | None = self.quoter.on_tick(
+        quotes: TargetQuotes | None = None if tripped else self.quoter.on_tick(
             book=snap,
             signal=sig,
             macro=macro,
@@ -247,7 +338,9 @@ class LivePaperRunner:
             )
             if fills:
                 self._handle_fills(fills)
-            self.store.update_quotes(quotes)
+                tripped = await self._check_portfolio_drawdown(snap.ts_local_ns)
+            if not tripped:
+                self.store.update_quotes(quotes)
 
         # Periodic SQLite state snapshot
         if snap.ts_local_ns - self._last_snapshot_ns[sym] >= self._snapshot_interval_ns:
@@ -258,6 +351,17 @@ class LivePaperRunner:
 
     async def _on_trade(self, trade: TradeEvent) -> None:
         sym = trade.symbol.upper()
+        if self.store.to_payload()["symbols"][sym]["feed_status"] != "SYNCED":
+            return
+
+        book = self._last_books.get(sym)
+        if book is None:
+            return
+        if self.ws_feed is None or not self.ws_feed.books[sym].synced:
+            return
+
+        if self._feed_components.get(sym, {}).get("trade") != "CONNECTED":
+            return
         macro = self._current_macro_state()
 
         if self.recorder is not None:
@@ -265,9 +369,10 @@ class LivePaperRunner:
 
         self.alpha_model.on_trade(trade)
 
-        fills = await self.exec_engine.on_trade(trade, book=self._last_books.get(sym))
+        fills = await self.exec_engine.on_trade(trade, book=book)
         if fills:
             self._handle_fills(fills)
+            await self._check_portfolio_drawdown(trade.ts_local_ns)
 
         self._sync_analytics_to_store(sym)
 
@@ -441,12 +546,32 @@ class LivePaperRunner:
         else:
             self._init_live_components()
             if self.world_risk is not None:
-                self._bg_tasks.append(asyncio.create_task(self.world_risk.start(), name="fred_sidecar"))
+                # start() owns its poll/clock tasks and returns after scheduling them.
+                await self.world_risk.start()
             if self.recorder is not None:
                 self._bg_tasks.append(asyncio.create_task(self.recorder.run(), name="parquet_recorder"))
             self._bg_tasks.append(asyncio.create_task(self.ws_feed.run(), name="binance_ws"))
 
-        await self.stop_event.wait()
+        stop_waiter = asyncio.create_task(self.stop_event.wait(), name="runner-stop-wait")
+        monitored = list(self._bg_tasks)
+        done, _ = await asyncio.wait(
+            [stop_waiter, *monitored], return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_waiter not in done:
+            for task in done:
+                if task is not stop_waiter:
+                    if task.cancelled():
+                        log.error("Background service %s was cancelled unexpectedly", task.get_name())
+                    elif task.exception() is not None:
+                        log.error(
+                            "Background service %s failed; initiating shutdown: %s",
+                            task.get_name(), task.exception(),
+                        )
+                    else:
+                        log.error("Background service %s exited unexpectedly", task.get_name())
+            self.stop_event.set()
+        stop_waiter.cancel()
+        await asyncio.gather(stop_waiter, return_exceptions=True)
         log.info("Shutdown requested; draining tasks and flushing state...")
 
         if self.ws_feed is not None:
@@ -472,9 +597,9 @@ class LivePaperRunner:
         if self.exec_engine is not None:
             for sym in self.symbols:
                 try:
-                    await self.exec_engine.cancel_all(sym, ts_local_ns=now_ns, risk_mode=risk_mode)
+                    self.exec_engine.emergency_cancel(sym)
                 except Exception as exc:
-                    log.exception("cancel_all failed for %s: %s", sym, exc)
+                    log.exception("Emergency cancel failed for %s: %s", sym, exc)
 
         if self.recorder is not None:
             try:

@@ -30,10 +30,12 @@ class BinanceMarketFeed:
         depth_speed: str = "100ms",
         snapshot_limit: int = 1000,
         top_n: int = 20,
+        on_status: Callable[[str, str, str | None], Awaitable[None] | None] | None = None,
     ) -> None:
         self.symbols = [s.upper() for s in symbols]
         self.on_book = on_book
         self.on_trade = on_trade
+        self.on_status = on_status
         self.depth_speed = depth_speed
         self.snapshot_limit = snapshot_limit
         self.books: dict[str, LocalOrderBook] = {
@@ -60,6 +62,18 @@ class BinanceMarketFeed:
 
     async def _emit_trade(self, trade: TradeEvent) -> None:
         res = self.on_trade(trade)
+        if asyncio.iscoroutine(res):
+            await res
+    async def _emit_status(
+        self,
+        symbol: str,
+        component: str,
+        status: str,
+    ) -> None:
+        if self.on_status is None:
+            return
+
+        res = self.on_status(symbol, component, status)
         if asyncio.iscoroutine(res):
             await res
 
@@ -90,15 +104,16 @@ class BinanceMarketFeed:
         session: aiohttp.ClientSession,
         symbol: str,
         delay_sec: float = 0.25,
-        max_attempts: int = 5,
     ) -> None:
+        """Keep retrying until synced or stopped; transient REST failures must not strand a symbol."""
         book = self.books[symbol]
         url = f"{REST_DEPTH_URL}?symbol={symbol}&limit={self.snapshot_limit}"
+        attempt = 0
 
-        for attempt in range(1, max_attempts + 1):
-            if self._stop_event.is_set():
-                return
-            await asyncio.sleep(delay_sec if attempt == 1 else min(0.5 * attempt, 3.0))
+        while not self._stop_event.is_set():
+            attempt += 1
+            backoff = delay_sec if attempt == 1 else min(delay_sec * (2 ** min(attempt - 1, 6)), 30.0)
+            await asyncio.sleep(backoff)
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     resp.raise_for_status()
@@ -106,6 +121,10 @@ class BinanceMarketFeed:
 
                 snaps = book.apply_snapshot(payload)
                 book.resync_count += 1
+                if book.synced:
+                    await self._emit_status(symbol, "depth", "SYNCED")
+                else:
+                    await self._emit_status(symbol, "depth", "RESYNCING")
                 logger.info(
                     "Synced %s snapshot (lastUpdateId=%s, replayed=%d, synced=%s)",
                     symbol,
@@ -117,13 +136,13 @@ class BinanceMarketFeed:
                     await self._emit_book(snap)
                 return
             except SequenceGapError as exc:
-                logger.warning("Snapshot sync retry %d/%d for %s: %s", attempt, max_attempts, symbol, exc)
+                logger.warning("Snapshot sync retry %d for %s: %s", attempt, symbol, exc)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("REST depth fetch failed (%d/%d) for %s: %s", attempt, max_attempts, symbol, exc)
+                logger.warning("REST depth fetch failed (attempt %d) for %s: %s", attempt, symbol, exc)
 
-        logger.error("Failed to sync %s after %d snapshot attempts", symbol, max_attempts)
+        logger.info("Snapshot synchronisation stopped for %s", symbol)
 
     async def _run_public_loop(self, session: aiohttp.ClientSession) -> None:
         backoff = 0.5
@@ -134,6 +153,8 @@ class BinanceMarketFeed:
                     self.books[sym].reset()
 
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_queue=4096) as ws:
+                    for sym in self.symbols:
+                        await self._emit_status(sym, "depth", "RESYNCING")
                     logger.info("Connected /public depth stream: %s", url)
                     backoff = 0.5
                     for sym in self.symbols:
@@ -156,8 +177,11 @@ class BinanceMarketFeed:
                             try:
                                 snap = book.apply_live_update(data)
                                 if snap is not None:
+                                    if book.synced:
+                                        await self._emit_status(sym, "depth", "SYNCED")
                                     await self._emit_book(snap)
                             except SequenceGapError as exc:
+                                await self._emit_status(sym, "depth", "RESYNCING")
                                 logger.warning("Triggering non-blocking resync for %s: %s", sym, exc)
                                 self._schedule_resync(session, sym, delay_sec=0.25)
                     finally:
@@ -169,6 +193,8 @@ class BinanceMarketFeed:
                 await self._cancel_resync_tasks()
                 if self._stop_event.is_set():
                     break
+                for sym in self.symbols:
+                    await self._emit_status(sym, "depth", "DISCONNECTED")
                 logger.warning("Public WS disconnected (%s); reconnecting in %.1fs", exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 15.0)
@@ -180,6 +206,8 @@ class BinanceMarketFeed:
             try:
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_queue=4096) as ws:
                     logger.info("Connected /market aggTrade stream: %s", url)
+                    for sym in self.symbols:
+                        await self._emit_status(sym, "trade", "CONNECTED")
                     backoff = 0.5
                     async for raw_msg in ws:
                         if self._stop_event.is_set():
@@ -206,6 +234,8 @@ class BinanceMarketFeed:
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                for sym in self.symbols:
+                    await self._emit_status(sym, "trade", "DISCONNECTED")
                 logger.warning("Market WS disconnected (%s); reconnecting in %.1fs", exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 15.0)

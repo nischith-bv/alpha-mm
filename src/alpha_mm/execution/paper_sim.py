@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import heapq
 import logging
+import math
+import random
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from alpha_mm.core.events import BookSnapshot, FillEvent, TargetQuotes, TradeEvent
+from alpha_mm.core.quote_edge import edge_price_bounds, meets_side_edge
 
 logger = logging.getLogger(__name__)
 
@@ -19,18 +22,25 @@ class PaperSimConfig:
 
     maker_fee: float = 0.00020          # 0.020% Binance USD-M Futures regular tier
     taker_fee: float = 0.00050          # 0.050% (unused while post_only=True)
-    latency_ms: float = 100.0           # One-way wire latency for place/cancel/replace
+    latency_ms: float = 100.0           # Backward-compatible fixed latency fallback
+    min_latency_ms: float | None = None
+    max_latency_ms: float | None = None
+    random_seed: int = 7
     post_only: bool = True              # Reject orders that would cross the live book
     queue_position_factor: float = 1.0  # 1.0 = pessimistic back of visible queue
-    cancel_shrink_queue: bool = True    # Clamp queue_ahead <= live book depth at level
+    cancel_shrink_queue: bool = False   # Cancellations are not assumed to be executions
     price_eps: float = 1e-9
     qty_eps: float = 1e-12
+    max_position_notional_usd: float | None = None
+    min_edge_bps: float | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PaperSimConfig:
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-        filtered = {k: v for k, v in data.items() if k in valid_fields}
-        return cls(**filtered)
+        unknown = sorted(set(data) - valid_fields)
+        if unknown:
+            raise ValueError(f"Unknown PaperSimConfig keys: {', '.join(unknown)}")
+        return cls(**data)
 
 
 @dataclass
@@ -59,6 +69,7 @@ class SymbolAccountState:
     fees_paid: float = 0.0
     fill_count: int = 0
     post_only_rejects: int = 0
+    edge_rejects: int = 0
     orders_placed: int = 0
     orders_cancelled: int = 0
 
@@ -94,7 +105,19 @@ class PaperExecutionEngine:
         self.config = config or PaperSimConfig()
         self._on_fill_cb = on_fill
 
-        self._latency_ns = int(round(self.config.latency_ms * NS_PER_MS))
+        cap = self.config.max_position_notional_usd
+        if cap is not None and (not math.isfinite(cap) or cap <= 0):
+            raise ValueError("max_position_notional_usd must be finite and positive")
+        if self.config.min_edge_bps is not None:
+            edge_price_bounds(1.0, self.config.maker_fee, self.config.min_edge_bps)
+
+        lo = self.config.min_latency_ms
+        hi = self.config.max_latency_ms
+        if lo is not None and lo < 0 or hi is not None and hi < 0:
+            raise ValueError("latency bounds must be non-negative")
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError("min_latency_ms cannot exceed max_latency_ms")
+        self._rng = random.Random(self.config.random_seed)
         self._order_seq = 0
         self._action_seq = 0
 
@@ -133,7 +156,7 @@ class PaperExecutionEngine:
         )
 
         # Immediately activate if latency_ms == 0
-        if self._latency_ns <= 0:
+        if self.config.latency_ms <= 0 and (self.config.min_latency_ms or 0) <= 0 and (self.config.max_latency_ms or 0) <= 0:
             self._process_pending_actions(quotes.ts_local_ns)
 
     def cancel_all(self, symbol: str, ts_local_ns: int, risk_mode: str = "NORMAL") -> None:
@@ -141,9 +164,29 @@ class PaperExecutionEngine:
         self._ensure_symbol(symbol)
         self._schedule_side(symbol, "BUY", None, 0.0, ts_local_ns, risk_mode)
         self._schedule_side(symbol, "SELL", None, 0.0, ts_local_ns, risk_mode)
-        if self._latency_ns <= 0:
+        if self.config.latency_ms <= 0 and (self.config.min_latency_ms or 0) <= 0 and (self.config.max_latency_ms or 0) <= 0:
             self._process_pending_actions(ts_local_ns)
+    def emergency_cancel(self, symbol: str) -> None:
+        """Immediately invalidate pending actions and remove active paper orders."""
+        self._ensure_symbol(symbol)
 
+        self._pending_heap = [
+            action for action in self._pending_heap
+            if action.symbol != symbol
+        ]
+        heapq.heapify(self._pending_heap)
+
+        for key in list(self._latest_pending):
+            if key[0] == symbol:
+                del self._latest_pending[key]
+
+        orders = self._active_orders[symbol]
+        account = self._accounts[symbol]
+
+        for side in ("BUY", "SELL"):
+            if orders[side] is not None:
+                orders[side] = None
+                account.orders_cancelled += 1
     def on_book(self, snapshot: BookSnapshot) -> None:
         """Update local book reference, activate matured orders, and clamp queue depth.
 
@@ -252,8 +295,14 @@ class PaperExecutionEngine:
             return
 
         self._action_seq += 1
+        latency_ms = self.config.latency_ms
+        if self.config.min_latency_ms is not None or self.config.max_latency_ms is not None:
+            lo = self.config.min_latency_ms if self.config.min_latency_ms is not None else latency_ms
+            hi = self.config.max_latency_ms if self.config.max_latency_ms is not None else latency_ms
+            latency_ms = self._rng.uniform(lo, hi)
+        latency_ns = int(round(latency_ms * NS_PER_MS))
         action = _PendingAction(
-            effective_ns=ts_local_ns + self._latency_ns,
+            effective_ns=ts_local_ns + latency_ns,
             seq=self._action_seq,
             symbol=symbol,
             side=side,
@@ -284,8 +333,11 @@ class PaperExecutionEngine:
         while self._pending_heap and self._pending_heap[0].effective_ns <= up_to_ns:
             action = heapq.heappop(self._pending_heap)
             key = (action.symbol, action.side)
-            if self._latest_pending.get(key) is action:
-                del self._latest_pending[key]
+            # A newer target superseded this in-flight command; stale wire commands
+            # must not briefly resurrect an obsolete quote.
+            if self._latest_pending.get(key) is not action:
+                continue
+            del self._latest_pending[key]
             self._activate_action(action)
 
     def _activate_action(self, action: _PendingAction) -> None:
@@ -302,6 +354,23 @@ class PaperExecutionEngine:
             return
 
         book = self._latest_books.get(action.symbol)
+
+        if self.config.min_edge_bps is not None:
+            if book is None or not math.isfinite(book.mid) or book.mid <= 0:
+                account.edge_rejects += 1
+                return
+            max_bid, min_ask = edge_price_bounds(
+                book.mid, self.config.maker_fee, self.config.min_edge_bps
+            )
+            bound = max_bid if action.side == "BUY" else min_ask
+            if not meets_side_edge(action.target_px, bound, buy=action.side == "BUY", mid=book.mid):
+                account.edge_rejects += 1
+                return
+
+        # Inventory may have changed while this replacement was in flight.
+        qty = min(action.target_qty, self._position_room(action.symbol, action.side))
+        if qty <= self.config.qty_eps:
+            return
 
         # Post-only check against live top-of-book at activation time
         if self.config.post_only and book is not None:
@@ -336,8 +405,8 @@ class PaperExecutionEngine:
             symbol=action.symbol,
             side=action.side,
             price=action.target_px,
-            orig_qty=action.target_qty,
-            remaining_qty=action.target_qty,
+            orig_qty=qty,
+            remaining_qty=qty,
             queue_ahead=queue_ahead,
             queue_ahead_start=queue_ahead,
             risk_mode=action.risk_mode,
@@ -345,6 +414,22 @@ class PaperExecutionEngine:
         )
         orders[action.side] = order
         account.orders_placed += 1
+
+    def _position_room(self, symbol: str, side: Side) -> float:
+        """Maximum additional quantity at the latest book mid.
+
+        With a cap enabled, missing or invalid marks prevent new exposure.
+        Existing inventory can exceed the cap after a market move.
+        """
+        cap = self.config.max_position_notional_usd
+        if cap is None:
+            return math.inf
+        book = self._latest_books.get(symbol)
+        if book is None or not math.isfinite(book.mid) or book.mid <= 0:
+            return 0.0
+        limit = cap / book.mid
+        position = self._accounts[symbol].position
+        return max(0.0, limit - position if side == "BUY" else limit + position)
 
     def _estimate_initial_queue(
         self,
@@ -398,13 +483,9 @@ class PaperExecutionEngine:
     def _match_buy_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
         eps = self.config.price_eps
 
-        # Case 1: Strict print-through below our resting bid -> full sweep at limit price
-        if trade.price < order.price - eps:
-            order.queue_ahead = 0.0
-            return self._record_fill(order, order.remaining_qty, trade)
-
-        # Case 2: Print at our bid -> only aggressive SELLS (is_buyer_maker=True) hit bids
-        if abs(trade.price - order.price) <= eps and trade.is_buyer_maker:
+        # Treat at-price and through-price aggressive sells as bounded by
+        # observed volume. Keep the estimated queue ahead until it is depleted.
+        if trade.is_buyer_maker and trade.price <= order.price + eps:
             return self._deplete_and_fill(order, trade)
 
         return None
@@ -412,13 +493,8 @@ class PaperExecutionEngine:
     def _match_sell_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
         eps = self.config.price_eps
 
-        # Case 1: Strict print-through above our resting ask -> full sweep at limit price
-        if trade.price > order.price + eps:
-            order.queue_ahead = 0.0
-            return self._record_fill(order, order.remaining_qty, trade)
-
-        # Case 2: Print at our ask -> only aggressive BUYS (is_buyer_maker=False) lift asks
-        if abs(trade.price - order.price) <= eps and not trade.is_buyer_maker:
+        # Apply the same conservative volume and queue rule to aggressive buys.
+        if not trade.is_buyer_maker and trade.price >= order.price - eps:
             return self._deplete_and_fill(order, trade)
 
         return None
@@ -441,8 +517,14 @@ class PaperExecutionEngine:
         order: PaperOrder,
         fill_qty: float,
         trade: TradeEvent,
-    ) -> FillEvent:
+    ) -> FillEvent | None:
         account = self._accounts[order.symbol]
+        # Recheck at match time as the mark and position can change after activation.
+        fill_qty = min(fill_qty, self._position_room(order.symbol, order.side))
+        if fill_qty <= self.config.qty_eps:
+            self._active_orders[order.symbol][order.side] = None
+            account.orders_cancelled += 1
+            return None
         notional = order.price * fill_qty
         fee = notional * self.config.maker_fee
 
@@ -459,6 +541,10 @@ class PaperExecutionEngine:
         order.remaining_qty = max(0.0, order.remaining_qty - fill_qty)
         if order.remaining_qty <= self.config.qty_eps:
             self._active_orders[order.symbol][order.side] = None
+        elif self._position_room(order.symbol, order.side) <= self.config.qty_eps:
+            # Do not leave a remainder resting after reaching the cap.
+            self._active_orders[order.symbol][order.side] = None
+            account.orders_cancelled += 1
 
         book = self._latest_books.get(order.symbol)
         mid_at_fill = book.mid if (book is not None and book.mid > 0.0) else trade.price
@@ -534,7 +620,9 @@ class AsyncPaperExecutionEngine:
         risk_mode: str = "NORMAL",
     ) -> None:
         self._engine.cancel_all(symbol, ts_local_ns=ts_local_ns, risk_mode=risk_mode)
-
+    def emergency_cancel(self, symbol: str) -> None:
+        """Immediate local safety cancellation; bypasses simulated wire latency."""
+        self._engine.emergency_cancel(symbol)
     def get_position(self, symbol: str) -> float:
         return self._engine.get_position(symbol)
 

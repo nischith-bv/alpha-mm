@@ -62,6 +62,8 @@ class ParquetRecorder:
         self.book_rows_written: int = 0
         self.trade_rows_written: int = 0
         self.files_written: int = 0
+        self.write_failures: int = 0
+        self.last_error: str | None = None
 
     def record_book(self, snap: BookSnapshot, risk_mode: str = "NORMAL") -> None:
         self._book_rows.append(
@@ -105,7 +107,7 @@ class ParquetRecorder:
 
     def _write_batch_sync(self, book_batch: list[dict], trade_batch: list[dict]) -> tuple[int, int, int]:
         day_str = self._utc_day_str()
-        stamp_ms = time.time_ns() // 1_000_000
+        stamp_ms = time.time_ns()
         files = 0
 
         if book_batch:
@@ -134,9 +136,19 @@ class ParquetRecorder:
             self._book_rows = []
             self._trade_rows = []
 
-            b_cnt, t_cnt, f_cnt = await asyncio.to_thread(
-                self._write_batch_sync, book_batch, trade_batch
-            )
+            try:
+                b_cnt, t_cnt, f_cnt = await asyncio.to_thread(
+                    self._write_batch_sync, book_batch, trade_batch
+                )
+            except Exception as exc:
+                # Restore failed data ahead of rows collected while the write was in flight.
+                self._book_rows = book_batch + self._book_rows
+                self._trade_rows = trade_batch + self._trade_rows
+                self.write_failures += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self._flush_needed.set()
+                raise
+            self.last_error = None
             self.book_rows_written += b_cnt
             self.trade_rows_written += t_cnt
             self.files_written += f_cnt
@@ -153,7 +165,13 @@ class ParquetRecorder:
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            await self.flush()
+            try:
+                await self.flush()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Keep the restored batch and retry on the next interval.
+                await asyncio.sleep(min(max(self.flush_interval_sec, 1.0), 30.0))
 
     async def close(self) -> None:
         self._stop_event.set()
