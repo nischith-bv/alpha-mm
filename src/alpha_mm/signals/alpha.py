@@ -31,6 +31,7 @@ class LinearAlphaConfig:
             "trade_imbalance": 0.60,
         }
     )
+    weights_by_symbol: dict[str, dict[str, float]] = field(default_factory=dict)
 
     @classmethod
     def from_json(cls, path: str | Path) -> LinearAlphaConfig:
@@ -80,6 +81,10 @@ class LinearMicrostructureAlpha:
         self.cfg = alpha_config or LinearAlphaConfig()
         self.feature_engine = feature_engine or FeatureEngine(feature_config)
         self._w = tuple(float(self.cfg.weights.get(name, 0.0)) for name in FEATURE_NAMES)
+        self._w_by_symbol: dict[str, tuple[float, ...]] = {
+            sym.upper(): tuple(float(wmap.get(name, 0.0)) for name in FEATURE_NAMES)
+            for sym, wmap in self.cfg.weights_by_symbol.items()
+        }
 
     def on_trade(self, trade: TradeEvent) -> None:
         self.feature_engine.on_trade(trade)
@@ -93,7 +98,8 @@ class LinearMicrostructureAlpha:
 
     def predict_alpha_bps(self, fv: FeatureVector) -> float:
         vals = extract_feature_array(fv)
-        raw_bps = self.cfg.intercept_bps + sum(w * x for w, x in zip(self._w, vals))
+        weights = self._w_by_symbol.get(fv.symbol.upper(), self._w)
+        raw_bps = self.cfg.intercept_bps + sum(w * x for w, x in zip(weights, vals))
         cap = abs(self.cfg.max_alpha_bps)
         return max(-cap, min(cap, raw_bps))
 

@@ -213,7 +213,9 @@ class LivePaperRunner:
         paper_dict.update({k: v for k, v in self.cfg.items() if k in paper_fields})
         # Use the same per-symbol limit as the quoter.
         paper_dict["max_position_notional_usd"] = quoter_cfg.max_notional_usd
-        paper_dict["min_edge_bps"] = quoter_cfg.min_edge_bps if quoter_cfg.enforce_side_edge else None
+        edge_mode = quoter_cfg.resolved_edge_mode
+        paper_dict["min_edge_bps"] = quoter_cfg.min_edge_bps if edge_mode in {"both", "entry_only"} else None
+        paper_dict["edge_entry_only"] = edge_mode == "entry_only"
         paper_cfg = PaperSimConfig.from_dict(paper_dict)
         self.exec_engine = AsyncPaperExecutionEngine(config=paper_cfg)
 

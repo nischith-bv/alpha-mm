@@ -1,0 +1,92 @@
+symbols:
+  - SOLUSDT
+  - SUIUSDT
+
+book:
+  depth_speed: 100ms
+  snapshot_limit: 1000
+  top_n_levels: 20
+
+fees:
+  maker_fee: 0.00020
+  taker_fee: 0.00050
+
+recorder:
+  output_dir: data/parquet
+  flush_interval_sec: 300.0
+  max_buffer_rows: 25000
+
+latency_sim:
+  min_latency_ms: 80
+  max_latency_ms: 150
+  random_seed: 7
+  cancel_shrink_queue: false
+
+signals:
+  trade_window_sec: 10.0
+  sigma_halflife_sec: 60.0
+  sigma_fast_halflife_sec: 5.0
+  min_sigma_rel: 0.00005         # Floor: 0.5 bps / sqrt(s)
+  max_tick_return: 0.02          # Clamp 2% single-tick spike in EWMA var
+  ofi_halflife_sec: 3.0
+  kappa_halflife_sec: 30.0
+  toxicity_trade_imb_thresh: 0.70
+  toxicity_min_trade_notional: 25000.0
+  # Calibrated to ~p90 10s trade notional per symbol from Dec 18-20 EC2 tape
+  toxicity_min_trade_notional_by_symbol:
+    SOLUSDT: 265000.0
+    SUIUSDT: 24000.0
+  toxicity_vol_ratio: 2.5
+
+alpha:
+  max_alpha_bps: 3.0
+  weights:
+    micro_offset_bps: 0.50
+    obi_l1: 0.65
+    obi_l5: 0.40
+    obi_l10: 0.0
+    ofi_norm: 0.0
+    trade_imbalance: 0.0
+  # Purged walk-forward Ridge fit on Dec 18-19 train split ONLY (zero Dec 20 leakage)
+  weights_by_symbol:
+    SOLUSDT:
+      micro_offset_bps: 0.74
+      obi_l1: 0.57
+      obi_l5: 0.25
+      obi_l10: 0.0
+      ofi_norm: 0.0
+      trade_imbalance: 0.0
+    SUIUSDT:
+      micro_offset_bps: 0.27
+      obi_l1: 0.78
+      obi_l5: 0.55
+      obi_l10: 0.0
+      ofi_norm: 0.0
+      trade_imbalance: 0.0
+
+strategy:
+  maker_fee: 0.00020
+  min_edge_bps: 2.0                   # Entry fee floor buffer (clears 2.0 bps maker fee)
+  enforce_side_edge: true
+  enforce_side_edge_mode: entry_only  # Clamp entry side only; let reducing side unwind freely
+  inventory_skew_bps_at_limit: 6.0    # Active linear skew to reduce bag-holding
+  alpha_pull_bps: 0.30                # Pull entry side when Ridge alpha opposes > 0.30 bps
+  toxic_reduce_only: true             # Pull entry side completely during toxic flow
+  gamma: 0.25
+  tau_sec: 30.0
+  toxicity_spread_mult: 1.5
+  toxicity_size_mult: 0.5
+  max_notional_usd: 1500.0
+  base_order_notional_usd: 250.0
+  max_drawdown_usd: 150.0
+  min_requote_ticks: 1
+  max_quote_age_ms: 1000
+  symbols:
+    SOLUSDT:
+      tick_size: 0.01
+      step_size: 0.01
+      min_qty: 0.01
+    SUIUSDT:
+      tick_size: 0.0001
+      step_size: 0.1
+      min_qty: 0.1

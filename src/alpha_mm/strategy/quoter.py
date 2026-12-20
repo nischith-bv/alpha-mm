@@ -29,13 +29,22 @@ class QuoterConfig:
     min_requote_ticks: int = 1
     max_quote_age_ms: int = 1_000
     enforce_side_edge: bool = True
+    enforce_side_edge_mode: str | None = None  # "both" | "entry_only" | "none"
     inventory_skew_bps_at_limit: float | None = None
+    alpha_pull_bps: float | None = None
+    toxic_reduce_only: bool = False
     symbols: dict[str, SymbolSpec] = field(
         default_factory=lambda: {
             "SOLUSDT": SymbolSpec(tick_size=0.01, step_size=0.01, min_qty=0.01),
             "SUIUSDT": SymbolSpec(tick_size=0.0001, step_size=0.1, min_qty=0.1),
         }
     )
+
+    @property
+    def resolved_edge_mode(self) -> str:
+        if self.enforce_side_edge_mode is not None:
+            return self.enforce_side_edge_mode.lower()
+        return "both" if self.enforce_side_edge else "none"
 
 
 def round_down_tick(price: float, tick_size: float) -> float:
@@ -76,6 +85,12 @@ class AvellanedaStoikovQuoter:
         skew = self.cfg.inventory_skew_bps_at_limit
         if skew is not None and (not math.isfinite(skew) or skew < 0 or self.cfg.max_notional_usd <= 0):
             raise ValueError("Inventory skew requires a finite nonnegative value and positive limit")
+        if self.cfg.resolved_edge_mode not in {"both", "entry_only", "none"}:
+            raise ValueError(f"Invalid enforce_side_edge_mode: {self.cfg.resolved_edge_mode!r}")
+        if self.cfg.alpha_pull_bps is not None and (
+            not math.isfinite(self.cfg.alpha_pull_bps) or self.cfg.alpha_pull_bps < 0
+        ):
+            raise ValueError("alpha_pull_bps must be finite and nonnegative")
         self._peak_pnl: float = 0.0
         self._drawdown: float = 0.0
         self._kill_switch_tripped: bool = False
@@ -204,12 +219,18 @@ class AvellanedaStoikovQuoter:
         bid_px: float | None = round_down_tick(r_t - 0.5 * delta_total, spec.tick_size)
         ask_px: float | None = round_up_tick(r_t + 0.5 * delta_total, spec.tick_size)
 
-        # Reservation skew can move one side inside the fee floor. Bound each
-        # side independently against the current mid, after its own maker fee.
-        if self.cfg.enforce_side_edge:
+        # Reservation skew can move one side inside the fee floor.
+        # In "both" mode, clamp both sides; in "entry_only" mode, clamp only the
+        # inventory-increasing side so reducing orders can skew freely to unwind.
+        edge_mode = self.cfg.resolved_edge_mode
+        long_pos = position > spec.min_qty * 0.5
+        short_pos = position < -spec.min_qty * 0.5
+        if edge_mode in {"both", "entry_only"}:
             max_bid, min_ask = edge_price_bounds(s_t, self.cfg.maker_fee, self.cfg.min_edge_bps)
-            bid_px = min(bid_px, round_down_tick(max_bid, spec.tick_size))
-            ask_px = max(ask_px, round_up_tick(min_ask, spec.tick_size))
+            if edge_mode == "both" or not short_pos:
+                bid_px = min(bid_px, round_down_tick(max_bid, spec.tick_size))
+            if edge_mode == "both" or not long_pos:
+                ask_px = max(ask_px, round_up_tick(min_ask, spec.tick_size))
 
         # 6. Post-only guard: never cross opposite best quote
         max_passive_bid = round_down_tick(best_ask - spec.tick_size, spec.tick_size)
@@ -251,12 +272,30 @@ class AvellanedaStoikovQuoter:
         bid_qty = round_qty_step(min(base_qty, buy_room), spec.step_size, spec.min_qty)
         ask_qty = round_qty_step(min(base_qty, sell_room), spec.step_size, spec.min_qty)
 
+        if self.cfg.toxic_reduce_only and signal.toxic:
+            reasons.append("REDUCE_ONLY")
+            if not short_pos:
+                bid_qty = 0.0
+            if not long_pos:
+                ask_qty = 0.0
+
+        if self.cfg.alpha_pull_bps is not None:
+            alpha_bps = (signal.alpha_hat / s_t) * 1e4
+            if not short_pos and alpha_bps < -self.cfg.alpha_pull_bps:
+                bid_qty = 0.0
+                reasons.append("ALPHA_PULL_BID")
+            if not long_pos and alpha_bps > self.cfg.alpha_pull_bps:
+                ask_qty = 0.0
+                reasons.append("ALPHA_PULL_ASK")
+
         if bid_qty <= 0.0:
             bid_px = None
-            reasons.append("MAX_LONG_CAP")
+            if "MAX_LONG_CAP" not in reasons and buy_room < spec.min_qty:
+                reasons.append("MAX_LONG_CAP")
         if ask_qty <= 0.0:
             ask_px = None
-            reasons.append("MAX_SHORT_CAP")
+            if "MAX_SHORT_CAP" not in reasons and sell_room < spec.min_qty:
+                reasons.append("MAX_SHORT_CAP")
 
         return TargetQuotes(
             symbol=book.symbol,
@@ -273,6 +312,7 @@ class AvellanedaStoikovQuoter:
         self,
         new_quote: TargetQuotes,
         book: BookSnapshot,
+        position: float = 0.0,
     ) -> bool:
         """Return True if quotes changed meaningfully, need a safety pull, or exceeded max age."""
         prev = self._last_quotes.get(new_quote.symbol)
@@ -294,12 +334,18 @@ class AvellanedaStoikovQuoter:
             return True
         if prev.ask_px is not None and prev.ask_px <= best_bid:
             return True
-        if self.cfg.enforce_side_edge and math.isfinite(book.mid) and book.mid > 0:
+        edge_mode = self.cfg.resolved_edge_mode
+        if edge_mode in {"both", "entry_only"} and math.isfinite(book.mid) and book.mid > 0:
+            spec_e = self._get_spec(new_quote.symbol)
+            long_pos = position > spec_e.min_qty * 0.5
+            short_pos = position < -spec_e.min_qty * 0.5
             max_bid, min_ask = edge_price_bounds(book.mid, self.cfg.maker_fee, self.cfg.min_edge_bps)
-            if prev.bid_px is not None and not meets_side_edge(prev.bid_px, max_bid, buy=True, mid=book.mid):
-                return True
-            if prev.ask_px is not None and not meets_side_edge(prev.ask_px, min_ask, buy=False, mid=book.mid):
-                return True
+            if (edge_mode == "both" or not short_pos) and prev.bid_px is not None:
+                if not meets_side_edge(prev.bid_px, max_bid, buy=True, mid=book.mid):
+                    return True
+            if (edge_mode == "both" or not long_pos) and prev.ask_px is not None:
+                if not meets_side_edge(prev.ask_px, min_ask, buy=False, mid=book.mid):
+                    return True
 
         # Tick-shift threshold check
         spec = self._get_spec(new_quote.symbol)
@@ -343,7 +389,7 @@ class AvellanedaStoikovQuoter:
             position=position,
             total_pnl=total_pnl,
         )
-        if self.should_requote(target, book):
+        if self.should_requote(target, book, position=position):
             self._last_quotes[book.symbol] = target
             return target
         return None

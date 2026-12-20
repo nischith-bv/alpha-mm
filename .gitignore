@@ -16,6 +16,11 @@ data/
 *.sqlite3-shm
 *.log
 logs/
+*.tar
+*.tar.gz
+data_ec2_*/
+fresh-audit/
+market-audit/
 
 # Python environments & caches
 .venv/
@@ -35,4 +40,3 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
-*.egg-info/

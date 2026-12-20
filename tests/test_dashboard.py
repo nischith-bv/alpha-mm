@@ -16,6 +16,9 @@ from alpha_mm.web.dashboard import TelemetryStore, create_dashboard_app
 
 def _seeded_store() -> TelemetryStore:
     store = TelemetryStore(symbols=["SOLUSDT", "SUIUSDT"])
+    store.update_feed_status("SOLUSDT", "SYNCED")
+    store.update_feed_status("SUIUSDT", "RESYNCING")
+
     now_ns = time.time_ns()
 
     store.update_book(

@@ -179,13 +179,18 @@ def load_parquet_stream(
 class _ReplayExecutionBridge:
     """Direct synchronous bridge to Night 2 PaperExecutionEngine and MarkoutTracker."""
 
-    def __init__(self, maker_fee: float, latency_ms: float) -> None:
+    def __init__(
+        self, maker_fee: float, latency_ms: float, max_position_notional_usd: float,
+        min_edge_bps: float | None = None,
+    ) -> None:
         self.tracker = MarkoutTracker(db_path=":memory:")
         self.fill_count: int = 0
         sim_cfg = PaperSimConfig(
             maker_fee=maker_fee,
             latency_ms=latency_ms,
             post_only=True,
+            max_position_notional_usd=max_position_notional_usd,
+            min_edge_bps=min_edge_bps,
         )
         self.sim = PaperExecutionEngine(config=sim_cfg, on_fill=self._on_fill)
 
@@ -202,6 +207,9 @@ class _ReplayExecutionBridge:
 
     def submit_quotes(self, quotes: TargetQuotes, risk_mode: str = "NORMAL") -> None:
         self.sim.submit_quotes(quotes, risk_mode=risk_mode)
+
+    def cancel_all(self, symbol: str, ts_local_ns: int) -> None:
+        self.sim.cancel_all(symbol, ts_local_ns, risk_mode="DRAWDOWN")
 
     def get_position(self, symbol: str) -> float:
         return self.sim.get_position(symbol)
@@ -241,6 +249,7 @@ def run_replay(
     quoter_cfg: QuoterConfig,
     latency_ms: float = 100.0,
     use_zero_alpha: bool = False,
+    trading_start_ns: int | None = None,
 ) -> dict[str, Any]:
     """Run a single-pass FIFO queue + latency replay over recorded events."""
     engine = FeatureEngine(feature_cfg)
@@ -250,18 +259,28 @@ def run_replay(
         else LinearMicrostructureAlpha(alpha_config=alpha_cfg, feature_engine=engine)
     )
     quoter = AvellanedaStoikovQuoter(quoter_cfg)
-    bridge = _ReplayExecutionBridge(maker_fee=quoter_cfg.maker_fee, latency_ms=latency_ms)
+    bridge = _ReplayExecutionBridge(
+        maker_fee=quoter_cfg.maker_fee,
+        latency_ms=latency_ms,
+        max_position_notional_usd=quoter_cfg.max_notional_usd,
+        min_edge_bps=quoter_cfg.min_edge_bps if quoter_cfg.enforce_side_edge else None,
+    )
     macro: MacroRiskState = default_normal_state("Offline replay NORMAL")
 
     quote_updates = 0
     last_mid = 0.0
     max_abs_pos = 0.0
+    drawdown_cancels_sent = False
 
     try:
         for _, _, ev in events:
             if isinstance(ev, TradeEvent):
                 alpha_model.on_trade(ev)
                 bridge.on_trade(ev)
+                if quoter.check_drawdown(bridge.get_total_pnl(symbol, last_mid)):
+                    if not drawdown_cancels_sent:
+                        bridge.cancel_all(symbol, ev.ts_local_ns)
+                        drawdown_cancels_sent = True
             else:
                 last_mid = ev.mid
                 bridge.on_book(ev)
@@ -269,6 +288,13 @@ def run_replay(
                 pos = bridge.get_position(symbol)
                 max_abs_pos = max(max_abs_pos, abs(pos))
                 total_pnl = bridge.get_total_pnl(symbol, ev.mid)
+                if quoter.check_drawdown(total_pnl):
+                    if not drawdown_cancels_sent:
+                        bridge.cancel_all(symbol, ev.ts_local_ns)
+                        drawdown_cancels_sent = True
+                    continue
+                if trading_start_ns is not None and ev.ts_local_ns < trading_start_ns:
+                    continue  # Warm up features on pre-OOS history without placing simulated orders.
                 target = quoter.on_tick(
                     book=ev,
                     signal=signal,
@@ -321,6 +347,8 @@ def fit_ridge_alpha_walkforward(
             mid_list.append(fv.mid)
             feat_rows.append(extract_feature_array(fv))
 
+    if not 0.5 <= train_frac < 1.0:
+        raise ValueError("train_frac must be in [0.5, 1.0)")
     ts_arr = np.asarray(ts_list, dtype=np.int64)
     mid_arr = np.asarray(mid_list, dtype=np.float64)
     X_all = np.asarray(feat_rows, dtype=np.float64)
@@ -328,15 +356,22 @@ def fit_ridge_alpha_walkforward(
     horizon_ns = int(horizon_sec * 1e9)
     future_idx = np.searchsorted(ts_arr, ts_arr + horizon_ns, side="left")
     valid = future_idx < len(ts_arr)
+    sample_ts = ts_arr[valid]
+    label_ts = ts_arr[future_idx[valid]]
     X = X_all[valid]
     y_bps = ((mid_arr[future_idx[valid]] - mid_arr[valid]) / mid_arr[valid]) * 1e4
 
-    split = int(len(X) * train_frac)
-    if split < 100 or (len(X) - split) < 50:
+    if len(X) < 150:
         raise ValueError(f"Insufficient samples for walk-forward fit: {len(X)} valid rows")
-
-    X_train, y_train = X[:split], y_bps[:split]
-    X_oos, y_oos = X[split:], y_bps[split:]
+    split_index = int(len(X) * train_frac)
+    split_ts_ns = int(sample_ts[split_index])
+    # Purge any training observation whose forward label reaches the OOS period.
+    train_mask = (sample_ts < split_ts_ns) & (label_ts < split_ts_ns)
+    oos_mask = sample_ts >= split_ts_ns
+    X_train, y_train = X[train_mask], y_bps[train_mask]
+    X_oos, y_oos = X[oos_mask], y_bps[oos_mask]
+    if len(X_train) < 100 or len(X_oos) < 50:
+        raise ValueError(f"Insufficient purged train/OOS samples: train={len(X_train)}, oos={len(X_oos)}")
 
     scaler = StandardScaler()
     X_train_s = scaler.fit_transform(X_train)
@@ -366,6 +401,8 @@ def fit_ridge_alpha_walkforward(
         "oos_rows": float(len(X_oos)),
         "oos_ic_corr": oos_corr,
         "oos_r2": oos_r2,
+        "split_ts_ns": float(split_ts_ns),
+        "purged_train_rows": float(int((sample_ts < split_ts_ns).sum()) - len(X_train)),
     }
     return calibrated, metrics
 
@@ -454,16 +491,17 @@ def main() -> None:
         print(f"Saved calibrated weights -> {args.save_weights}")
 
     # Evaluate grid strictly on out-of-sample tail events
-    oos_start = int(len(events) * args.train_frac)
-    oos_events = events[oos_start:]
-    print(f"\n=== OOS Parameter Sweep ({len(oos_events):,} events) ===")
+    split_ts_ns = int(fit_metrics["split_ts_ns"])
+    oos_events = events
+    print(f"\n=== OOS Parameter Sweep (trading starts at local ns {split_ts_ns}) ===")
     for gamma, min_edge_bps, tox_thresh in itertools.product(
         [0.10, 0.25, 0.50], [0.25, 0.50, 1.00], [0.65, 0.80]
     ):
         f_cfg = replace(feature_cfg, toxicity_trade_imb_thresh=tox_thresh)
         q_cfg = replace(quoter_cfg, gamma=gamma, min_edge_bps=min_edge_bps)
         res = run_replay(
-            oos_events, args.symbol, f_cfg, calibrated, q_cfg, latency_ms=args.latency_ms
+            oos_events, args.symbol, f_cfg, calibrated, q_cfg,
+            latency_ms=args.latency_ms, trading_start_ns=split_ts_ns
         )
         pnl_val = float(res.get("mtm_pnl_sim", res.get("total_pnl", 0.0)))
         print(

@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.3.0 (v3)
+- Added `enforce_side_edge_mode` (`"both" | "entry_only" | "none"`) in `QuoterConfig` and `edge_entry_only` in `PaperSimConfig`, allowing inventory-reducing quotes to skew freely while keeping fee-floor clamping on entry orders (fixes v2 bag-holding / 40-78 min hold times).
+- Added `alpha_pull_bps` entry gating (pull opposing entry side when Ridge alpha exceeds threshold) and `toxic_reduce_only` (pull entry side completely during toxic flow without blocking exits).
+- Added `toxicity_min_trade_notional_by_symbol` in `FeatureConfig` (`SOLUSDT: 265000`, `SUIUSDT: 24000` vs flat `25000` across a 13x liquidity gap).
+- Added `weights_by_symbol` in `LinearAlphaConfig` and deployed strictly out-of-sample Ridge weights fit on Dec 18-19 (`obi_l1`, `micro_offset_bps`, `obi_l5`; zeroed `trade_imbalance`).
+- Added `config/v3.yaml`, `deploy/alpha-mm-v3.service`, and `tests/test_v3_features.py` (65/65 unit tests passing).
+- 12h unseen OOS FIFO replay (`Dec 20 00Z-12Z`, `0.02%` maker fee): reduced net loss from `-$32.27` (`-12.67 bps/turn`, v2) to `-$1.83` (`-1.26 bps/turn`, v3), lifting realized spread from `+1.50` to `+2.12 bps`.
+
+## 0.2.0
+- Hardened Binance order-book snapshot retries.
+- Added seeded latency-range simulation and conservative queue defaults.
+- Prevented superseded pending quote actions from activating.
+- Preserved Parquet batches on write failure and added retry diagnostics.
+- Made FRED calendar refresh all-or-nothing on partial failures.
+- Corrected FRED release 17 label.
+- Purged walk-forward training labels crossing the OOS boundary and retained feature warm-up.
+- Added strict dataclass configuration validation and background task supervision.
+- Replaced invalid `httpx2` development dependency and documented setup/limitations.

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from alpha_mm.core.events import BookSnapshot, TradeEvent
 
@@ -20,6 +20,7 @@ class FeatureConfig:
     toxicity_min_trade_notional: float = 25_000.0
     toxicity_vol_ratio: float = 2.5
     min_dt_sec: float = 0.05
+    toxicity_min_trade_notional_by_symbol: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -290,7 +291,13 @@ class FeatureEngine:
     def _get_state(self, symbol: str) -> SymbolFeatureState:
         state = self._states.get(symbol)
         if state is None:
-            state = SymbolFeatureState(symbol, self.cfg)
+            override = self.cfg.toxicity_min_trade_notional_by_symbol.get(symbol.upper())
+            cfg = (
+                replace(self.cfg, toxicity_min_trade_notional=float(override))
+                if override is not None
+                else self.cfg
+            )
+            state = SymbolFeatureState(symbol, cfg)
             self._states[symbol] = state
         return state
 

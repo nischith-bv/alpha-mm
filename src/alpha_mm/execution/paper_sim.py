@@ -33,6 +33,7 @@ class PaperSimConfig:
     qty_eps: float = 1e-12
     max_position_notional_usd: float | None = None
     min_edge_bps: float | None = None
+    edge_entry_only: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PaperSimConfig:
@@ -356,16 +357,21 @@ class PaperExecutionEngine:
         book = self._latest_books.get(action.symbol)
 
         if self.config.min_edge_bps is not None:
-            if book is None or not math.isfinite(book.mid) or book.mid <= 0:
-                account.edge_rejects += 1
-                return
-            max_bid, min_ask = edge_price_bounds(
-                book.mid, self.config.maker_fee, self.config.min_edge_bps
+            is_reducing = (
+                (action.side == "BUY" and account.position < -self.config.qty_eps)
+                or (action.side == "SELL" and account.position > self.config.qty_eps)
             )
-            bound = max_bid if action.side == "BUY" else min_ask
-            if not meets_side_edge(action.target_px, bound, buy=action.side == "BUY", mid=book.mid):
-                account.edge_rejects += 1
-                return
+            if not (self.config.edge_entry_only and is_reducing):
+                if book is None or not math.isfinite(book.mid) or book.mid <= 0:
+                    account.edge_rejects += 1
+                    return
+                max_bid, min_ask = edge_price_bounds(
+                    book.mid, self.config.maker_fee, self.config.min_edge_bps
+                )
+                bound = max_bid if action.side == "BUY" else min_ask
+                if not meets_side_edge(action.target_px, bound, buy=action.side == "BUY", mid=book.mid):
+                    account.edge_rejects += 1
+                    return
 
         # Inventory may have changed while this replacement was in flight.
         qty = min(action.target_qty, self._position_room(action.symbol, action.side))
