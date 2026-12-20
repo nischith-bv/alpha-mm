@@ -1,8 +1,17 @@
-# Alpha-MM v0.2.0
+# Alpha-MM v0.3.0 (v3)
 
 A research and **paper-trading-only** crypto market-making framework for Binance USD-M Futures public market data. It combines a local L2 order book, microstructure features, a linear alpha model, an Avellaneda–Stoikov-style quoter, a latency/queue paper simulator, Parquet recording, SQLite markout analytics, a dashboard, and an optional FRED macro calendar.
 
 > **Safety:** This repository does not place real Binance orders. The Binance integration consumes public market data; execution is simulated locally. Do not treat paper P&L as evidence of live profitability. Fees, queue position, partial fills, exchange throttles, funding, liquidation, outages, and market impact can differ materially from this simulator.
+
+## What's changed in v0.3.0 (v3)
+
+- **Entry-only side fee floor (`enforce_side_edge_mode: entry_only`):** Clamps only inventory-increasing orders outside the fee-aware edge bound (`min_edge_bps: 2.0` + `maker_fee: 0.00020`), letting reducing orders skew freely to unwind. Fixes v2's bag-holding (40–78 min average hold times).
+- **Active linear inventory skew (`inventory_skew_bps_at_limit: 6.0`):** Scales reservation skew smoothly across the per-symbol notional limit (`$1,500`).
+- **Alpha-opposing entry pull (`alpha_pull_bps: 0.30`):** Pulls the entry side when short-horizon Ridge alpha opposes it by more than `0.30 bps` (never blocks reducing exits).
+- **Per-symbol toxicity & reduce-only mode (`toxic_reduce_only: true`):** Calibrated `toxicity_min_trade_notional_by_symbol` (`SOLUSDT: $265k`, `SUIUSDT: $24k` vs the old flat `$25k` across a 13× liquidity gap) and switches to reduce-only during toxic flow.
+- **Per-symbol Ridge alpha weights (`weights_by_symbol`):** Purged walk-forward Ridge fit on Dec 18–19 (`obi_l1`, `micro_offset_bps`, `obi_l5`; `trade_imbalance` zeroed after showing negative Ridge weight).
+- **Config & deployment:** Added `config/v3.yaml`, `deploy/alpha-mm-v3.service`, and `tests/test_v3_features.py` (65/65 unit tests passing). See `CHANGELOG.md` for v0.2.0 and OOS comparison metrics (`-$32.27` / `-12.67 bps` in v2 → `-$1.83` / `-1.26 bps` in v3 on 12h unseen Dec 20 OOS replay, realized spread `+2.12 bps` clearing the `2.00 bps` maker fee).
 
 ## What's changed in v0.2.0
 
@@ -70,7 +79,11 @@ Open `http://127.0.0.1:8000` in your browser. Stop with `Ctrl+C`.
 After mock mode works:
 
 ```powershell
-python scripts/run_live_paper.py
+# Run v3 configuration (recommended)
+python scripts/run_live_paper.py --config config/v3.yaml
+
+# Or legacy v2 baseline config
+python scripts/run_live_paper.py --config config/default.yaml
 ```
 
 This connects to Binance public market-data streams and runs the local paper execution engine. It does **not** submit exchange orders. Keep the dashboard bound to localhost unless you deliberately understand the network exposure; do not expose it to the public internet.
@@ -106,10 +119,12 @@ The walk-forward procedure is chronological and purges training samples whose fo
 ## Monitoring and analytics
 
 - Dashboard: `http://127.0.0.1:8000`
-- Default market symbols: `SOLUSDT`, `SUIUSDT` (edit `config/default.yaml`).
+- Default market symbols: `SOLUSDT`, `SUIUSDT` (`config/v3.yaml` for v3, `config/default.yaml` for legacy v2).
 - Parquet market data: `data/parquet/`
 - SQLite paper ledger: `data/paper_ledger.sqlite3` (unless changed in config).
 - Macro calendar: `config/macro_events.yaml`.
+- Ledger comparison & audit tools: `scripts/audit_paper_ledger.py`, `scripts/compare_paper_ledgers.py`.
+- Systemd template: `deploy/alpha-mm-v3.service` (bind to localhost or your Tailscale IP only).
 
 To verify configured FRED release IDs, set `FRED_API_KEY` in `.env`, then run:
 
@@ -149,4 +164,4 @@ python -m compileall -q src scripts tests
 - The macro sidecar's static-only mode is not a complete economic calendar.
 - Backtest results can still be distorted by historical data quality, survivorship/selection effects, latency assumptions, and unmodelled costs.
 
-Treat v0.2 as a hardened research/paper baseline, not a production trading system.
+Treat v0.3.0 (v3) as an active paper-trading research baseline, not a production trading system.
