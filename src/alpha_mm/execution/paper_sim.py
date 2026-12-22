@@ -34,6 +34,7 @@ class PaperSimConfig:
     max_position_notional_usd: float | None = None
     min_edge_bps: float | None = None
     edge_entry_only: bool = False
+    dust_notional_usd: float = 0.0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PaperSimConfig:
@@ -357,12 +358,15 @@ class PaperExecutionEngine:
         book = self._latest_books.get(action.symbol)
 
         if self.config.min_edge_bps is not None:
-            is_reducing = (
+            mid_ok = book is not None and math.isfinite(book.mid) and book.mid > 0
+            pos_usd = abs(account.position) * book.mid if mid_ok else 0.0
+            is_material = pos_usd >= self.config.dust_notional_usd if self.config.dust_notional_usd > 0 else True
+            is_reducing = is_material and (
                 (action.side == "BUY" and account.position < -self.config.qty_eps)
                 or (action.side == "SELL" and account.position > self.config.qty_eps)
             )
             if not (self.config.edge_entry_only and is_reducing):
-                if book is None or not math.isfinite(book.mid) or book.mid <= 0:
+                if not mid_ok:
                     account.edge_rejects += 1
                     return
                 max_bid, min_ask = edge_price_bounds(

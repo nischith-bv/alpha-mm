@@ -44,6 +44,8 @@ class FeatureVector:
     sigma_fast_rel: float
     kappa: float          # 1 / price units
     toxic: bool
+    ret_30s_bps: float = 0.0
+    ret_60s_bps: float = 0.0
 
 
 def compute_obi(
@@ -100,6 +102,9 @@ class SymbolFeatureState:
         self._last_mid: float = 0.0
         self._last_spread: float = 0.0
         self._last_features: FeatureVector | None = None
+        # (ts_local_ns, mid) sampled at <= 1 Hz for trailing 30s/60s returns
+        self._mid_history: deque[tuple[int, float]] = deque()
+        self._last_hist_ns: int = -1
 
     @property
     def last_features(self) -> FeatureVector | None:
@@ -245,6 +250,31 @@ class SymbolFeatureState:
         trade_imb = (self._signed_vol / self._total_vol) if self._total_vol > 1e-12 else 0.0
         trade_imb = max(-1.0, min(1.0, trade_imb))
 
+        # 6b. Trailing 30s / 60s mid returns (bps) for mean-reversion signal
+        ret_30s_bps = 0.0
+        ret_60s_bps = 0.0
+        if mid > 0.0:
+            if book.ts_local_ns - self._last_hist_ns >= 1_000_000_000:
+                self._mid_history.append((book.ts_local_ns, mid))
+                self._last_hist_ns = book.ts_local_ns
+            hist_cutoff = book.ts_local_ns - 65_000_000_000
+            while len(self._mid_history) > 1 and self._mid_history[0][0] < hist_cutoff:
+                self._mid_history.popleft()
+            t30 = book.ts_local_ns - 30_000_000_000
+            t60 = book.ts_local_ns - 60_000_000_000
+            m30 = m60 = None
+            for hts, hmid in self._mid_history:
+                if hts <= t60:
+                    m60 = hmid
+                if hts <= t30:
+                    m30 = hmid
+                elif m30 is not None:
+                    break
+            if m30 is not None and m30 > 0.0:
+                ret_30s_bps = (mid / m30 - 1.0) * 1e4
+            if m60 is not None and m60 > 0.0:
+                ret_60s_bps = (mid / m60 - 1.0) * 1e4
+
         # 7. Toxicity flag: one-sided heavy tape OR sudden realized volatility regime spike
         one_sided_sweep = (
             abs(trade_imb) >= self.cfg.toxicity_trade_imb_thresh
@@ -276,6 +306,8 @@ class SymbolFeatureState:
             sigma_fast_rel=sigma_fast_rel,
             kappa=kappa,
             toxic=toxic,
+            ret_30s_bps=ret_30s_bps,
+            ret_60s_bps=ret_60s_bps,
         )
         self._last_features = fv
         return fv

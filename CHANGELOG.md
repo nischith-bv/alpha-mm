@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (v4)
+- Fixed v3 dust-flip bug (`no_flip_on_reduce: true`, `dust_notional_usd: 25.0`) in both `AvellanedaStoikovQuoter` and `PaperExecutionEngine`: residual dust below `$25` no longer disables entry guards, and reducing orders are clamped to `|position|` so exits cannot flip across zero unprotected (eliminates the 44.5% dust-flip ping-pong seen in v3's 48h run).
+- Added `exit_min_edge_bps: 0.0` (mid floor on reducing exits) and tuned `inventory_skew_bps_at_limit: 4.0` (best unseen Dec 21 OOS candidate: `+$4.18` / `+1.62 bps` across 16h Asia+US).
+- Added trailing `ret_30s_bps` and `ret_60s_bps` mean-reversion features to `FeatureVector`/`FeatureEngine`/`FEATURE_NAMES`, with purged walk-forward 5-feature Ridge weights fit on Dec 18-21 (`+30s` unseen Dec 22 OOS IC improved on both `SOLUSDT` `0.1229 -> 0.1240` and `SUIUSDT` `0.1323 -> 0.1354`).
+- Added `record_only_symbols` support in `scripts/run_live_paper.py` to record wider-spread mid-cap perps (`NEARUSDT` ~4.79 bps, `APTUSDT` ~2.99 bps) to Parquet with zero trading/risk impact for v5 research.
+- Added `config/v4.yaml`, `deploy/alpha-mm-v4.service`, and `tests/test_v4_features.py`.
+
 ## 0.3.0 (v3)
 - Added `enforce_side_edge_mode` (`"both" | "entry_only" | "none"`) in `QuoterConfig` and `edge_entry_only` in `PaperSimConfig`, allowing inventory-reducing quotes to skew freely while keeping fee-floor clamping on entry orders (fixes v2 bag-holding / 40-78 min hold times).
 - Added `alpha_pull_bps` entry gating (pull opposing entry side when Ridge alpha exceeds threshold) and `toxic_reduce_only` (pull entry side completely during toxic flow without blocking exits).

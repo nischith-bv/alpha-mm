@@ -1,8 +1,16 @@
-# Alpha-MM v0.3.0 (v3)
+# Alpha-MM v0.4.0 (v4)
 
 A research and **paper-trading-only** crypto market-making framework for Binance USD-M Futures public market data. It combines a local L2 order book, microstructure features, a linear alpha model, an Avellaneda–Stoikov-style quoter, a latency/queue paper simulator, Parquet recording, SQLite markout analytics, a dashboard, and an optional FRED macro calendar.
 
 > **Safety:** This repository does not place real Binance orders. The Binance integration consumes public market data; execution is simulated locally. Do not treat paper P&L as evidence of live profitability. Fees, queue position, partial fills, exchange throttles, funding, liquidation, outages, and market impact can differ materially from this simulator.
+
+## What's changed in v0.4.0 (v4)
+
+- **No-flip dust guard (`no_flip_on_reduce: true`, `dust_notional_usd: 25.0`):** Fixes the v3 dust-flip bug where `$0.60–$1.20` residual dust disabled entry guards for the next `$250` order (`44.5%` of v3's 48h live fills were flips across zero). Reducing orders are now clamped to `|position|`, and dust below `$25` is treated as flat in both `quoter.py` and `paper_sim.py`.
+- **Exit mid floor & gentler skew (`exit_min_edge_bps: 0.0`, `inventory_skew_bps_at_limit: 4.0`):** Avoids giving up negative spread on reducing orders while keeping average hold times controlled.
+- **Mean-reversion Ridge alpha (`ret_30s_bps`, `ret_60s_bps`):** Added trailing 30s/60s returns to `FeatureEngine`/`FEATURE_NAMES` and refit purged walk-forward Ridge on Dec 18–21 (improved `+30s` unseen Dec 22 OOS IC on both `SOLUSDT` and `SUIUSDT`).
+- **Record-only wider-spread symbols (`record_only_symbols: [NEARUSDT, APTUSDT]`):** Subscribes and records L2 + `aggTrade` Parquet for wider-spread mid-caps (`NEARUSDT` ~4.79 bps, `APTUSDT` ~2.99 bps) with zero trading/risk impact for v5 research.
+- **Config & deployment:** Added `config/v4.yaml`, `deploy/alpha-mm-v4.service`, and `tests/test_v4_features.py`.
 
 ## What's changed in v0.3.0 (v3)
 
@@ -79,10 +87,11 @@ Open `http://127.0.0.1:8000` in your browser. Stop with `Ctrl+C`.
 After mock mode works:
 
 ```powershell
-# Run v3 configuration (recommended)
-python scripts/run_live_paper.py --config config/v3.yaml
+# Run v4 configuration (recommended)
+python scripts/run_live_paper.py --config config/v4.yaml
 
-# Or legacy v2 baseline config
+# Or legacy v3 / v2 configs
+python scripts/run_live_paper.py --config config/v3.yaml
 python scripts/run_live_paper.py --config config/default.yaml
 ```
 
@@ -164,4 +173,4 @@ python -m compileall -q src scripts tests
 - The macro sidecar's static-only mode is not a complete economic calendar.
 - Backtest results can still be distorted by historical data quality, survivorship/selection effects, latency assumptions, and unmodelled costs.
 
-Treat v0.3.0 (v3) as an active paper-trading research baseline, not a production trading system.
+Treat v0.4.0 (v4) as an active paper-trading research baseline, not a production trading system.

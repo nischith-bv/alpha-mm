@@ -14,6 +14,8 @@ FEATURE_NAMES: tuple[str, ...] = (
     "obi_l10",
     "ofi_norm",
     "trade_imbalance",
+    "ret_30s_bps",
+    "ret_60s_bps",
 )
 
 
@@ -60,6 +62,8 @@ def extract_feature_array(fv: FeatureVector) -> list[float]:
         fv.obi_l10,
         fv.ofi_norm,
         fv.trade_imbalance,
+        fv.ret_30s_bps,
+        fv.ret_60s_bps,
     ]
 
 

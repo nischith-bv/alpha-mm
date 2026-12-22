@@ -33,6 +33,9 @@ class QuoterConfig:
     inventory_skew_bps_at_limit: float | None = None
     alpha_pull_bps: float | None = None
     toxic_reduce_only: bool = False
+    no_flip_on_reduce: bool = False
+    dust_notional_usd: float = 0.0
+    exit_min_edge_bps: float | None = None
     symbols: dict[str, SymbolSpec] = field(
         default_factory=lambda: {
             "SOLUSDT": SymbolSpec(tick_size=0.01, step_size=0.01, min_qty=0.01),
@@ -91,6 +94,12 @@ class AvellanedaStoikovQuoter:
             not math.isfinite(self.cfg.alpha_pull_bps) or self.cfg.alpha_pull_bps < 0
         ):
             raise ValueError("alpha_pull_bps must be finite and nonnegative")
+        if not math.isfinite(self.cfg.dust_notional_usd) or self.cfg.dust_notional_usd < 0:
+            raise ValueError("dust_notional_usd must be finite and nonnegative")
+        if self.cfg.exit_min_edge_bps is not None and (
+            not math.isfinite(self.cfg.exit_min_edge_bps) or self.cfg.exit_min_edge_bps < 0
+        ):
+            raise ValueError("exit_min_edge_bps must be finite and nonnegative")
         self._peak_pnl: float = 0.0
         self._drawdown: float = 0.0
         self._kill_switch_tripped: bool = False
@@ -221,16 +230,25 @@ class AvellanedaStoikovQuoter:
 
         # Reservation skew can move one side inside the fee floor.
         # In "both" mode, clamp both sides; in "entry_only" mode, clamp only the
-        # inventory-increasing side so reducing orders can skew freely to unwind.
+        # inventory-increasing side (treating residual dust below dust_notional_usd
+        # as flat so dust never waives entry guards for a full opposite-side flip).
         edge_mode = self.cfg.resolved_edge_mode
-        long_pos = position > spec.min_qty * 0.5
-        short_pos = position < -spec.min_qty * 0.5
+        pos_notional = abs(position) * s_t
+        is_material = pos_notional >= self.cfg.dust_notional_usd if self.cfg.dust_notional_usd > 0 else True
+        long_pos = is_material and position > spec.min_qty * 0.5
+        short_pos = is_material and position < -spec.min_qty * 0.5
         if edge_mode in {"both", "entry_only"}:
             max_bid, min_ask = edge_price_bounds(s_t, self.cfg.maker_fee, self.cfg.min_edge_bps)
             if edge_mode == "both" or not short_pos:
                 bid_px = min(bid_px, round_down_tick(max_bid, spec.tick_size))
+            elif self.cfg.exit_min_edge_bps is not None:
+                exit_bid, _ = edge_price_bounds(s_t, 0.0, self.cfg.exit_min_edge_bps)
+                bid_px = min(bid_px, round_down_tick(exit_bid, spec.tick_size))
             if edge_mode == "both" or not long_pos:
                 ask_px = max(ask_px, round_up_tick(min_ask, spec.tick_size))
+            elif self.cfg.exit_min_edge_bps is not None:
+                _, exit_ask = edge_price_bounds(s_t, 0.0, self.cfg.exit_min_edge_bps)
+                ask_px = max(ask_px, round_up_tick(exit_ask, spec.tick_size))
 
         # 6. Post-only guard: never cross opposite best quote
         max_passive_bid = round_down_tick(best_ask - spec.tick_size, spec.tick_size)
@@ -265,12 +283,14 @@ class AvellanedaStoikovQuoter:
         if signal.toxic:
             reasons.append("TOXIC")
 
-        # Remaining capacity on each side
+        # Remaining capacity on each side (clamp reducing side to |position| when no_flip_on_reduce)
         buy_room = max(0.0, max_inv_base - position)
         sell_room = max(0.0, max_inv_base + position)
+        raw_bid_qty = min(base_qty, abs(position)) if (self.cfg.no_flip_on_reduce and short_pos) else min(base_qty, buy_room)
+        raw_ask_qty = min(base_qty, abs(position)) if (self.cfg.no_flip_on_reduce and long_pos) else min(base_qty, sell_room)
 
-        bid_qty = round_qty_step(min(base_qty, buy_room), spec.step_size, spec.min_qty)
-        ask_qty = round_qty_step(min(base_qty, sell_room), spec.step_size, spec.min_qty)
+        bid_qty = round_qty_step(raw_bid_qty, spec.step_size, spec.min_qty)
+        ask_qty = round_qty_step(raw_ask_qty, spec.step_size, spec.min_qty)
 
         if self.cfg.toxic_reduce_only and signal.toxic:
             reasons.append("REDUCE_ONLY")
@@ -337,8 +357,9 @@ class AvellanedaStoikovQuoter:
         edge_mode = self.cfg.resolved_edge_mode
         if edge_mode in {"both", "entry_only"} and math.isfinite(book.mid) and book.mid > 0:
             spec_e = self._get_spec(new_quote.symbol)
-            long_pos = position > spec_e.min_qty * 0.5
-            short_pos = position < -spec_e.min_qty * 0.5
+            is_material = (abs(position) * book.mid) >= self.cfg.dust_notional_usd if self.cfg.dust_notional_usd > 0 else True
+            long_pos = is_material and position > spec_e.min_qty * 0.5
+            short_pos = is_material and position < -spec_e.min_qty * 0.5
             max_bid, min_ask = edge_price_bounds(book.mid, self.cfg.maker_fee, self.cfg.min_edge_bps)
             if (edge_mode == "both" or not short_pos) and prev.bid_px is not None:
                 if not meets_side_edge(prev.bid_px, max_bid, buy=True, mid=book.mid):

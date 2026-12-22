@@ -77,6 +77,14 @@ class LivePaperRunner:
             (s["symbol"] if isinstance(s, dict) else str(s)).upper()
             for s in raw_symbols
         ]
+        raw_rec_only = cfg.get("record_only_symbols", [])
+        self.record_only_symbols: list[str] = [
+            (s["symbol"] if isinstance(s, dict) else str(s)).upper()
+            for s in raw_rec_only
+            if (s["symbol"] if isinstance(s, dict) else str(s)).upper() not in self.symbols
+        ]
+        self._record_only_set: set[str] = set(self.record_only_symbols)
+        self.all_symbols: list[str] = self.symbols + self.record_only_symbols
 
         self.store = TelemetryStore(symbols=self.symbols)
         self.stop_event = asyncio.Event()
@@ -84,8 +92,9 @@ class LivePaperRunner:
         self._last_books: dict[str, BookSnapshot] = {}
         self._feed_components: dict[str, dict[str, str]] = {
             sym: {"depth": "CONNECTING", "trade": "CONNECTING"}
-            for sym in self.symbols
+            for sym in self.all_symbols
         }
+        self._record_only_status: dict[str, str] = {s: "CONNECTING" for s in self.record_only_symbols}
         self._last_snapshot_ns: dict[str, int] = {s: 0 for s in self.symbols}
         self._snapshot_interval_ns = 10_000_000_000  # 10s SQLite equity snapshots
         self._last_macro_eval_s = 0.0
@@ -117,7 +126,12 @@ class LivePaperRunner:
             return
 
         previous_component = self._feed_components[sym][component]
-        previous_combined = self.store.to_payload()["symbols"][sym]["feed_status"]
+        is_rec_only = sym in self._record_only_set
+        previous_combined = (
+            self._record_only_status[sym]
+            if is_rec_only
+            else self.store.to_payload()["symbols"][sym]["feed_status"]
+        )
 
         self._feed_components[sym][component] = status
 
@@ -132,18 +146,23 @@ class LivePaperRunner:
         else:
             combined = "CONNECTING"
 
-        self.store.update_feed_status(sym, combined)
+        if is_rec_only:
+            self._record_only_status[sym] = combined
+        else:
+            self.store.update_feed_status(sym, combined)
 
         if combined != "SYNCED":
             self._last_books.pop(sym, None)
 
-            if self.exec_engine is not None:
+            if not is_rec_only and self.exec_engine is not None:
                 self.exec_engine.emergency_cancel(sym)
 
         if previous_component != status or previous_combined != combined:
+            tag = " [record-only]" if is_rec_only else ""
             log.info(
-                "Feed health %s: depth=%s trade=%s combined=%s",
+                "Feed health %s%s: depth=%s trade=%s combined=%s",
                 sym,
+                tag,
                 components["depth"],
                 components["trade"],
                 combined,
@@ -216,6 +235,7 @@ class LivePaperRunner:
         edge_mode = quoter_cfg.resolved_edge_mode
         paper_dict["min_edge_bps"] = quoter_cfg.min_edge_bps if edge_mode in {"both", "entry_only"} else None
         paper_dict["edge_entry_only"] = edge_mode == "entry_only"
+        paper_dict["dust_notional_usd"] = quoter_cfg.dust_notional_usd
         paper_cfg = PaperSimConfig.from_dict(paper_dict)
         self.exec_engine = AsyncPaperExecutionEngine(config=paper_cfg)
 
@@ -242,7 +262,7 @@ class LivePaperRunner:
         # 7. Split /public + /market Binance USD-M Futures WebSocket feed
         book_cfg = self.cfg.get("book", {})
         self.ws_feed = BinanceMarketFeed(
-            symbols=self.symbols,
+            symbols=self.all_symbols,
             on_book=self._on_book,
             on_trade=self._on_trade,
             on_status=self._on_feed_status,
@@ -308,6 +328,11 @@ class LivePaperRunner:
         self._last_books[sym] = snap
         macro = self._current_macro_state()
 
+        if sym in self._record_only_set:
+            if self.recorder is not None:
+                self.recorder.record_book(snap, risk_mode=macro.risk_mode)
+            return
+
         self.store.update_macro_risk(macro)
         self.store.update_book(snap)
 
@@ -353,7 +378,13 @@ class LivePaperRunner:
 
     async def _on_trade(self, trade: TradeEvent) -> None:
         sym = trade.symbol.upper()
-        if self.store.to_payload()["symbols"][sym]["feed_status"] != "SYNCED":
+        is_rec_only = sym in self._record_only_set
+        status = (
+            self._record_only_status.get(sym)
+            if is_rec_only
+            else self.store.to_payload()["symbols"][sym]["feed_status"]
+        )
+        if status != "SYNCED":
             return
 
         book = self._last_books.get(sym)
@@ -368,6 +399,9 @@ class LivePaperRunner:
 
         if self.recorder is not None:
             self.recorder.record_trade(trade, risk_mode=macro.risk_mode)
+
+        if is_rec_only:
+            return
 
         self.alpha_model.on_trade(trade)
 

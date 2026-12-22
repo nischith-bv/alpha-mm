@@ -2,7 +2,7 @@
 
 ## 1. Mission & Core Philosophy
 
-**Current packaged baseline:** v0.3.0 / v3 (paper-trading/research only; live on EC2 with `config/v3.yaml` and Parquet recorder enabled). See `README.md` and `CHANGELOG.md` for setup, changes, OOS results, and remaining limitations.
+**Current packaged baseline:** v0.4.0 / v4 (paper-trading/research only; live on EC2 with `config/v4.yaml`, Parquet recorder enabled on `SOLUSDT`/`SUIUSDT` + record-only `NEARUSDT`/`APTUSDT`). See `README.md` and `CHANGELOG.md` for setup, changes, OOS results, and remaining limitations.
 Build a modular Python `asyncio` **alpha-skewed market maker** combining the **Avellaneda-Stoikov** inventory-control framework with **Cartea-Jaimungal** short-horizon microstructure drift, paired with a **FRED API macro risk gate** (`world_risk.py`).
 
 Design principles:
