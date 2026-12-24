@@ -180,17 +180,35 @@ class _ReplayExecutionBridge:
     """Direct synchronous bridge to Night 2 PaperExecutionEngine and MarkoutTracker."""
 
     def __init__(
-        self, maker_fee: float, latency_ms: float, max_position_notional_usd: float,
+        self,
+        maker_fee: float,
+        latency_ms: float,
+        max_position_notional_usd: float,
         min_edge_bps: float | None = None,
+        *,
+        min_latency_ms: float | None = None,
+        max_latency_ms: float | None = None,
+        random_seed: int = 7,
+        edge_entry_only: bool = False,
+        dust_notional_usd: float = 0.0,
+        min_edge_bps_by_symbol: dict[str, float] | None = None,
+        max_position_notional_usd_by_symbol: dict[str, float] | None = None,
     ) -> None:
         self.tracker = MarkoutTracker(db_path=":memory:")
         self.fill_count: int = 0
         sim_cfg = PaperSimConfig(
             maker_fee=maker_fee,
             latency_ms=latency_ms,
+            min_latency_ms=min_latency_ms,
+            max_latency_ms=max_latency_ms,
+            random_seed=random_seed,
             post_only=True,
             max_position_notional_usd=max_position_notional_usd,
             min_edge_bps=min_edge_bps,
+            edge_entry_only=edge_entry_only,
+            dust_notional_usd=dust_notional_usd,
+            min_edge_bps_by_symbol=dict(min_edge_bps_by_symbol or {}),
+            max_position_notional_usd_by_symbol=dict(max_position_notional_usd_by_symbol or {}),
         )
         self.sim = PaperExecutionEngine(config=sim_cfg, on_fill=self._on_fill)
 
@@ -250,8 +268,11 @@ def run_replay(
     latency_ms: float = 100.0,
     use_zero_alpha: bool = False,
     trading_start_ns: int | None = None,
+    min_latency_ms: float | None = 80.0,
+    max_latency_ms: float | None = 150.0,
+    random_seed: int = 7,
 ) -> dict[str, Any]:
-    """Run a single-pass FIFO queue + latency replay over recorded events."""
+    """Run a single-pass FIFO queue + latency replay over recorded events (parity w/ live)."""
     engine = FeatureEngine(feature_cfg)
     alpha_model = (
         ZeroAlphaModel(feature_engine=engine)
@@ -259,11 +280,25 @@ def run_replay(
         else LinearMicrostructureAlpha(alpha_config=alpha_cfg, feature_engine=engine)
     )
     quoter = AvellanedaStoikovQuoter(quoter_cfg)
+    edge_mode = quoter_cfg.resolved_edge_mode
     bridge = _ReplayExecutionBridge(
         maker_fee=quoter_cfg.maker_fee,
         latency_ms=latency_ms,
+        min_latency_ms=min_latency_ms,
+        max_latency_ms=max_latency_ms,
+        random_seed=random_seed,
         max_position_notional_usd=quoter_cfg.max_notional_usd,
-        min_edge_bps=quoter_cfg.min_edge_bps if quoter_cfg.enforce_side_edge else None,
+        min_edge_bps=quoter_cfg.min_edge_bps if edge_mode in {"both", "entry_only"} else None,
+        edge_entry_only=(edge_mode == "entry_only"),
+        dust_notional_usd=quoter_cfg.dust_notional_usd,
+        min_edge_bps_by_symbol=(
+            {k: v.min_edge_bps for k, v in quoter_cfg.symbols.items() if v.min_edge_bps is not None}
+            if edge_mode in {"both", "entry_only"}
+            else {}
+        ),
+        max_position_notional_usd_by_symbol={
+            k: v.max_notional_usd for k, v in quoter_cfg.symbols.items() if v.max_notional_usd is not None
+        },
     )
     macro: MacroRiskState = default_normal_state("Offline replay NORMAL")
 

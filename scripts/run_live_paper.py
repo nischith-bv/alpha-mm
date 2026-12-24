@@ -90,6 +90,7 @@ class LivePaperRunner:
         self.stop_event = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._last_books: dict[str, BookSnapshot] = {}
+        self._last_signals: dict[str, SignalState] = {}
         self._feed_components: dict[str, dict[str, str]] = {
             sym: {"depth": "CONNECTING", "trade": "CONNECTING"}
             for sym in self.all_symbols
@@ -236,6 +237,20 @@ class LivePaperRunner:
         paper_dict["min_edge_bps"] = quoter_cfg.min_edge_bps if edge_mode in {"both", "entry_only"} else None
         paper_dict["edge_entry_only"] = edge_mode == "entry_only"
         paper_dict["dust_notional_usd"] = quoter_cfg.dust_notional_usd
+        paper_dict["min_edge_bps_by_symbol"] = (
+            {
+                sym: spec.min_edge_bps
+                for sym, spec in quoter_cfg.symbols.items()
+                if spec.min_edge_bps is not None
+            }
+            if edge_mode in {"both", "entry_only"}
+            else {}
+        )
+        paper_dict["max_position_notional_usd_by_symbol"] = {
+            sym: spec.max_notional_usd
+            for sym, spec in quoter_cfg.symbols.items()
+            if spec.max_notional_usd is not None
+        }
         paper_cfg = PaperSimConfig.from_dict(paper_dict)
         self.exec_engine = AsyncPaperExecutionEngine(config=paper_cfg)
 
@@ -301,16 +316,53 @@ class LivePaperRunner:
 
     def _handle_fills(self, fills: list[FillEvent]) -> None:
         for fill in fills:
+            st_before = self.markouts.get_pnl_state(fill.symbol)
+            pos_before = float(getattr(st_before, "position", 0.0))
+            sgn = 1.0 if fill.side == "BUY" else -1.0
+            pos_after = pos_before + sgn * fill.qty
+            if abs(pos_before * fill.price) < 1e-6 or pos_before * sgn > 0:
+                role = "ENTRY"
+            elif pos_before * pos_after >= -1e-6:
+                role = "REDUCE"
+            else:
+                role = "FLIP"
+
+            sig = self._last_signals.get(fill.symbol.upper())
+            mid_ref = fill.mid_at_fill if fill.mid_at_fill > 0 else fill.price
+            sigma_bps = (sig.sigma / mid_ref * 1e4) if (sig is not None and mid_ref > 0) else 0.0
+            alpha_bps = (sig.alpha_hat / mid_ref * 1e4) if (sig is not None and mid_ref > 0) else 0.0
+            vol_gate = self.quoter.is_vol_gate_active(fill.symbol) if self.quoter is not None else False
+            fast_ret = self.quoter.fast_ret_10s_bps(fill.symbol) if self.quoter is not None else 0.0
+            pos_before_usd = pos_before * fill.mid_at_fill
+
             self.markouts.on_fill(fill)
+            self.markouts.record_fill_context(
+                fill_row_id=getattr(self.markouts, "_last_fill_row_id", None),
+                order_id=fill.order_id,
+                symbol=fill.symbol,
+                ts_fill_ns=fill.ts_fill_ns,
+                role=role,
+                sigma_bps=sigma_bps,
+                alpha_bps=alpha_bps,
+                vol_gate_active=vol_gate,
+                fast_ret_10s_bps=fast_ret,
+                pos_before_usd=pos_before_usd,
+            )
             self.store.record_fill(fill)
             log.info(
-                "FILL %s %s qty=%.4f px=%.5f mid=%.5f fee=%.5f mode=%s",
+                "FILL %s %s role=%s qty=%.4f px=%.5f mid=%.5f fee=%.5f q=%.1f sig=%.2fbps alpha=%+.2fbps ret10=%.1fbps vg=%s mode=%s",
                 fill.symbol,
                 fill.side,
+                role,
                 fill.qty,
                 fill.price,
                 fill.mid_at_fill,
                 fill.fee,
+                fill.queue_ahead_start,
+                sigma_bps,
+                alpha_bps,
+                fast_ret,
+                vol_gate,
                 fill.risk_mode,
             )
     async def _on_book(self, snap: BookSnapshot) -> None:
@@ -345,6 +397,7 @@ class LivePaperRunner:
 
         # Update microstructure features + alpha signal
         sig: SignalState = self.alpha_model.on_book(snap)
+        self._last_signals[sym] = sig
         self.store.update_signal(sig)
 
         # Throttled quoting via AvellanedaStoikovQuoter.on_tick

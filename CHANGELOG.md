@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 (v5)
+- Fixed simulator semantics (`PaperSimConfig`): `apply_actions_in_wire_order: true` (matured cancels/replaces execute in FIFO arrival order even when newer quotes are queued) and `strict_print_through_fill: true` (same-side trades printing strictly through price fill remaining qty within position cap).
+- Fixed `scripts/replay_backtest.py` live parity (`min_latency_ms: 80`, `max_latency_ms: 150`, `random_seed: 7`, `edge_entry_only`, `dust_notional_usd: 25.0`, per-symbol overrides).
+- Added per-symbol volatility reduce-only circuit breaker (`max_entry_sigma_bps_by_symbol`: `SOL/SUI 2.0`, `NEAR 1.5`) with hysteresis (`vol_gate_exit_ratio: 0.80`), minimum hold (`vol_gate_min_hold_sec: 30.0`), fast 10s price-move trigger (`vol_gate_fast_ret_bps: 40.0`), and reduced sizing/cap while active (`0.5x`).
+- Added queue-preserving resize threshold (`min_requote_qty_frac: 0.15`), per-symbol `SymbolSpec` overrides (`min_edge_bps`, `base_order_notional_usd`, `max_notional_usd`), and `fill_context` SQLite logging (`role`, `sigma_bps`, `alpha_bps`, `vol_gate_active`, `fast_ret_10s_bps`, `pos_before_usd`).
+- Promoted `NEARUSDT` to live paper trading at smaller initial size (`$100 / $600 cap`, `min_edge_bps: 0.5`, verified live Binance `exchangeInfo` filters); replaced thin `APTUSDT` with 5 wider-spread record-only pairs (`LTCUSDT`, `UNIUSDT`, `DOGEUSDT`, `INJUSDT`, `WIFUSDT`).
+- Added `config/v5.yaml`, `config/v4_control.yaml` (simultaneous fixed-sim control), `scripts/validate_v5_oos.py`, `RESEARCH_V5.md`, and `tests/test_v5_features.py` (80/80 unit tests passing).
+
 ## 0.4.0 (v4)
 - Fixed v3 dust-flip bug (`no_flip_on_reduce: true`, `dust_notional_usd: 25.0`) in both `AvellanedaStoikovQuoter` and `PaperExecutionEngine`: residual dust below `$25` no longer disables entry guards, and reducing orders are clamped to `|position|` so exits cannot flip across zero unprotected (eliminates the 44.5% dust-flip ping-pong seen in v3's 48h run).
 - Added `exit_min_edge_bps: 0.0` (mid floor on reducing exits) and tuned `inventory_skew_bps_at_limit: 4.0` (best unseen Dec 21 OOS candidate: `+$4.18` / `+1.62 bps` across 16h Asia+US).

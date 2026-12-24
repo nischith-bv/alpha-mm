@@ -35,6 +35,10 @@ class PaperSimConfig:
     min_edge_bps: float | None = None
     edge_entry_only: bool = False
     dust_notional_usd: float = 0.0
+    apply_actions_in_wire_order: bool = True   # Execute matured cancels/replaces in FIFO arrival order
+    strict_print_through_fill: bool = True     # Fill within cap when same-side trade prints strictly through price
+    min_edge_bps_by_symbol: dict[str, float] = field(default_factory=dict)
+    max_position_notional_usd_by_symbol: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PaperSimConfig:
@@ -112,6 +116,11 @@ class PaperExecutionEngine:
             raise ValueError("max_position_notional_usd must be finite and positive")
         if self.config.min_edge_bps is not None:
             edge_price_bounds(1.0, self.config.maker_fee, self.config.min_edge_bps)
+        for sym, me in self.config.min_edge_bps_by_symbol.items():
+            edge_price_bounds(1.0, self.config.maker_fee, me)
+        for sym, mcap in self.config.max_position_notional_usd_by_symbol.items():
+            if not math.isfinite(mcap) or mcap <= 0:
+                raise ValueError(f"max_position_notional_usd_by_symbol[{sym}] must be finite and positive")
 
         lo = self.config.min_latency_ms
         hi = self.config.max_latency_ms
@@ -335,11 +344,11 @@ class PaperExecutionEngine:
         while self._pending_heap and self._pending_heap[0].effective_ns <= up_to_ns:
             action = heapq.heappop(self._pending_heap)
             key = (action.symbol, action.side)
-            # A newer target superseded this in-flight command; stale wire commands
-            # must not briefly resurrect an obsolete quote.
-            if self._latest_pending.get(key) is not action:
+            is_latest = self._latest_pending.get(key) is action
+            if is_latest:
+                del self._latest_pending[key]
+            elif not self.config.apply_actions_in_wire_order:
                 continue
-            del self._latest_pending[key]
             self._activate_action(action)
 
     def _activate_action(self, action: _PendingAction) -> None:
@@ -357,7 +366,8 @@ class PaperExecutionEngine:
 
         book = self._latest_books.get(action.symbol)
 
-        if self.config.min_edge_bps is not None:
+        sym_min_edge = self.config.min_edge_bps_by_symbol.get(action.symbol.upper(), self.config.min_edge_bps)
+        if sym_min_edge is not None:
             mid_ok = book is not None and math.isfinite(book.mid) and book.mid > 0
             pos_usd = abs(account.position) * book.mid if mid_ok else 0.0
             is_material = pos_usd >= self.config.dust_notional_usd if self.config.dust_notional_usd > 0 else True
@@ -370,7 +380,7 @@ class PaperExecutionEngine:
                     account.edge_rejects += 1
                     return
                 max_bid, min_ask = edge_price_bounds(
-                    book.mid, self.config.maker_fee, self.config.min_edge_bps
+                    book.mid, self.config.maker_fee, sym_min_edge
                 )
                 bound = max_bid if action.side == "BUY" else min_ask
                 if not meets_side_edge(action.target_px, bound, buy=action.side == "BUY", mid=book.mid):
@@ -431,7 +441,7 @@ class PaperExecutionEngine:
         With a cap enabled, missing or invalid marks prevent new exposure.
         Existing inventory can exceed the cap after a market move.
         """
-        cap = self.config.max_position_notional_usd
+        cap = self.config.max_position_notional_usd_by_symbol.get(symbol.upper(), self.config.max_position_notional_usd)
         if cap is None:
             return math.inf
         book = self._latest_books.get(symbol)
@@ -493,8 +503,11 @@ class PaperExecutionEngine:
     def _match_buy_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
         eps = self.config.price_eps
 
-        # Treat at-price and through-price aggressive sells as bounded by
-        # observed volume. Keep the estimated queue ahead until it is depleted.
+        if self.config.strict_print_through_fill and trade.is_buyer_maker and trade.price < order.price - eps:
+            order.queue_ahead = 0.0
+            return self._record_fill(order, order.remaining_qty, trade)
+
+        # At-price (or through-price when strict_print_through_fill=False): queue-depleted fill.
         if trade.is_buyer_maker and trade.price <= order.price + eps:
             return self._deplete_and_fill(order, trade)
 
@@ -503,7 +516,10 @@ class PaperExecutionEngine:
     def _match_sell_order(self, order: PaperOrder, trade: TradeEvent) -> FillEvent | None:
         eps = self.config.price_eps
 
-        # Apply the same conservative volume and queue rule to aggressive buys.
+        if self.config.strict_print_through_fill and not trade.is_buyer_maker and trade.price > order.price + eps:
+            order.queue_ahead = 0.0
+            return self._record_fill(order, order.remaining_qty, trade)
+
         if not trade.is_buyer_maker and trade.price >= order.price - eps:
             return self._deplete_and_fill(order, trade)
 

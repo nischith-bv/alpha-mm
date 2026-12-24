@@ -1,8 +1,19 @@
-# Alpha-MM v0.4.0 (v4)
+# Alpha-MM v0.5.0 (v5)
 
 A research and **paper-trading-only** crypto market-making framework for Binance USD-M Futures public market data. It combines a local L2 order book, microstructure features, a linear alpha model, an Avellaneda–Stoikov-style quoter, a latency/queue paper simulator, Parquet recording, SQLite markout analytics, a dashboard, and an optional FRED macro calendar.
 
 > **Safety:** This repository does not place real Binance orders. The Binance integration consumes public market data; execution is simulated locally. Do not treat paper P&L as evidence of live profitability. Fees, queue position, partial fills, exchange throttles, funding, liquidation, outages, and market impact can differ materially from this simulator.
+
+## What's changed in v0.5.0 (v5)
+
+- **Fixed simulator errors:**
+  - `apply_actions_in_wire_order: true` executes matured in-flight cancels/replaces in FIFO arrival order even when a newer quote is queued.
+  - `strict_print_through_fill: true` fills resting orders when a same-side trade prints strictly through their price (clamped by the position cap).
+  - `scripts/replay_backtest.py` now matches live `PaperSimConfig` parity (`80–150 ms` latency, `edge_entry_only`, `dust_notional_usd`, per-symbol overrides).
+- **Per-symbol volatility reduce-only circuit breaker (`max_entry_sigma_bps_by_symbol`):** `SOL/SUI: 2.0 bps/√s`, `NEAR: 1.5 bps/√s`, with hysteresis (`0.80×`), `30s` minimum hold, fast `10s` move trigger (`40 bps`), and `0.5×` sizing/cap while active.
+- **Queue-preserving resize threshold (`min_requote_qty_frac: 0.15`) & per-fill `fill_context` SQLite logging** (`role`, `sigma_bps`, `alpha_bps`, `vol_gate_active`, `fast_ret_10s_bps`, `pos_before_usd`).
+- **Promoted `NEARUSDT` to live paper trading** (smaller size: `$100 / $600 cap`, `min_edge_bps: 0.5`) alongside `SOLUSDT`/`SUIUSDT`; replaced thin `APTUSDT` with 5 record-only wider-spread pairs (`LTCUSDT`, `UNIUSDT`, `DOGEUSDT`, `INJUSDT`, `WIFUSDT`).
+- **Simultaneous control & pass/fail rule:** See [RESEARCH_V5.md](RESEARCH_V5.md), `config/v4_control.yaml`, and `scripts/validate_v5_oos.py` (`80/80` unit tests passing).
 
 ## What's changed in v0.4.0 (v4)
 
@@ -87,10 +98,14 @@ Open `http://127.0.0.1:8000` in your browser. Stop with `Ctrl+C`.
 After mock mode works:
 
 ```powershell
-# Run v4 configuration (recommended)
-python scripts/run_live_paper.py --config config/v4.yaml
+# Run v5 configuration (recommended)
+python scripts/run_live_paper.py --config config/v5.yaml
 
-# Or legacy v3 / v2 configs
+# Run simultaneous v4 control (fixed simulator, separate ledger, no duplicate Parquet)
+python scripts/run_live_paper.py --config config/v4_control.yaml --port 8001 --no-recorder
+
+# Or legacy v4 / v3 / v2 configs
+python scripts/run_live_paper.py --config config/v4.yaml
 python scripts/run_live_paper.py --config config/v3.yaml
 python scripts/run_live_paper.py --config config/default.yaml
 ```
@@ -173,4 +188,4 @@ python -m compileall -q src scripts tests
 - The macro sidecar's static-only mode is not a complete economic calendar.
 - Backtest results can still be distorted by historical data quality, survivorship/selection effects, latency assumptions, and unmodelled costs.
 
-Treat v0.4.0 (v4) as an active paper-trading research baseline, not a production trading system.
+Treat v0.5.0 (v5) as an active paper-trading research baseline, not a production trading system.

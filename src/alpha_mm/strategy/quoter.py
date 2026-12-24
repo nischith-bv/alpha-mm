@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
 
@@ -13,6 +14,9 @@ class SymbolSpec:
     tick_size: float
     step_size: float
     min_qty: float
+    min_edge_bps: float | None = None
+    base_order_notional_usd: float | None = None
+    max_notional_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,13 @@ class QuoterConfig:
     no_flip_on_reduce: bool = False
     dust_notional_usd: float = 0.0
     exit_min_edge_bps: float | None = None
+    min_requote_qty_frac: float = 0.0
+    max_entry_sigma_bps_by_symbol: dict[str, float] = field(default_factory=dict)
+    vol_gate_exit_ratio: float = 0.80
+    vol_gate_min_hold_sec: float = 30.0
+    vol_gate_fast_ret_bps: float | None = None
+    vol_gate_size_mult: float = 0.5
+    vol_gate_max_notional_mult: float = 0.5
     symbols: dict[str, SymbolSpec] = field(
         default_factory=lambda: {
             "SOLUSDT": SymbolSpec(tick_size=0.01, step_size=0.01, min_qty=0.01),
@@ -104,6 +115,61 @@ class AvellanedaStoikovQuoter:
         self._drawdown: float = 0.0
         self._kill_switch_tripped: bool = False
         self._last_quotes: dict[str, TargetQuotes] = {}
+        # Volatility reduce-only gate state (hysteresis + min hold + fast 10s move)
+        self._vol_gate_active: dict[str, bool] = {}
+        self._vol_gate_entered_ns: dict[str, int] = {}
+        self._mid_hist_10s: dict[str, deque[tuple[int, float]]] = {}
+        self._last_fast_ret_bps: dict[str, float] = {}
+
+    def is_vol_gate_active(self, symbol: str) -> bool:
+        return self._vol_gate_active.get(symbol.upper(), False)
+
+    def fast_ret_10s_bps(self, symbol: str) -> float:
+        return self._last_fast_ret_bps.get(symbol.upper(), 0.0)
+
+    def _update_vol_gate(self, symbol: str, ts_ns: int, mid: float, sigma_bps: float) -> bool:
+        sym = symbol.upper()
+        # Update 10s mid ring buffer for fast price-move trigger
+        hist = self._mid_hist_10s.setdefault(sym, deque())
+        if not hist or ts_ns - hist[-1][0] >= 500_000_000:
+            hist.append((ts_ns, mid))
+        cutoff = ts_ns - 12_000_000_000
+        while len(hist) > 1 and hist[0][0] < cutoff:
+            hist.popleft()
+        t10 = ts_ns - 10_000_000_000
+        ref_mid = hist[0][1]
+        for hts, hmid in hist:
+            if hts <= t10:
+                ref_mid = hmid
+            else:
+                break
+        fast_ret = abs((mid / ref_mid - 1.0) * 1e4) if ref_mid > 0 else 0.0
+        self._last_fast_ret_bps[sym] = fast_ret
+
+        sig_thresh = self.cfg.max_entry_sigma_bps_by_symbol.get(sym)
+        fast_thresh = self.cfg.vol_gate_fast_ret_bps
+        if sig_thresh is None and fast_thresh is None:
+            self._vol_gate_active[sym] = False
+            return False
+
+        trip = (sig_thresh is not None and sigma_bps >= sig_thresh) or (
+            fast_thresh is not None and fast_ret >= fast_thresh
+        )
+        active = self._vol_gate_active.get(sym, False)
+        if not active:
+            if trip:
+                self._vol_gate_active[sym] = True
+                self._vol_gate_entered_ns[sym] = ts_ns
+                return True
+            return False
+        # Already active: enforce min hold time + hysteresis exit band
+        held_sec = (ts_ns - self._vol_gate_entered_ns.get(sym, ts_ns)) * 1e-9
+        sig_clear = sig_thresh is None or sigma_bps <= sig_thresh * self.cfg.vol_gate_exit_ratio
+        fast_clear = fast_thresh is None or fast_ret <= fast_thresh * self.cfg.vol_gate_exit_ratio
+        if held_sec >= self.cfg.vol_gate_min_hold_sec and sig_clear and fast_clear:
+            self._vol_gate_active[sym] = False
+            return False
+        return True
 
     @property
     def kill_switch_tripped(self) -> bool:
@@ -149,6 +215,17 @@ class AvellanedaStoikovQuoter:
     ) -> TargetQuotes:
         """Compute unthrottled TargetQuotes according to Section 4 mathematics."""
         spec = self._get_spec(book.symbol)
+        eff_min_edge_bps = spec.min_edge_bps if spec.min_edge_bps is not None else self.cfg.min_edge_bps
+        eff_base_notional = (
+            spec.base_order_notional_usd
+            if spec.base_order_notional_usd is not None
+            else self.cfg.base_order_notional_usd
+        )
+        eff_max_notional = (
+            spec.max_notional_usd
+            if spec.max_notional_usd is not None
+            else self.cfg.max_notional_usd
+        )
         s_t = book.mid
         best_bid = book.bids[0][0] if book.bids else 0.0
         best_ask = book.asks[0][0] if book.asks else 0.0
@@ -167,11 +244,15 @@ class AvellanedaStoikovQuoter:
         if self.cfg.inventory_skew_bps_at_limit is None:
             inventory_skew = position * gamma * sigma_sq_tau
         else:
-            max_base = self.cfg.max_notional_usd / s_t
+            max_base = eff_max_notional / s_t
             inventory_skew = (
                 s_t * self.cfg.inventory_skew_bps_at_limit * 1e-4 * position / max_base
             )
         r_t = s_t + signal.alpha_hat + alpha_macro - inventory_skew
+        sigma_bps = (signal.sigma / s_t) * 1e4
+        vol_gate_active = self._update_vol_gate(book.symbol, book.ts_local_ns, s_t, sigma_bps)
+        if vol_gate_active:
+            eff_max_notional *= self.cfg.vol_gate_max_notional_mult
 
         # 2. Drawdown kill-switch check
         self.check_drawdown(total_pnl)
@@ -220,7 +301,7 @@ class AvellanedaStoikovQuoter:
         eff_spread_mult = macro.spread_mult * (
             self.cfg.toxicity_spread_mult if signal.toxic else 1.0
         )
-        min_edge = s_t * self.cfg.min_edge_bps * 1e-4
+        min_edge = s_t * eff_min_edge_bps * 1e-4
         fee_floor = 2.0 * self.cfg.maker_fee * s_t + min_edge
         delta_total = max(eff_spread_mult * delta_as, fee_floor)
 
@@ -238,7 +319,7 @@ class AvellanedaStoikovQuoter:
         long_pos = is_material and position > spec.min_qty * 0.5
         short_pos = is_material and position < -spec.min_qty * 0.5
         if edge_mode in {"both", "entry_only"}:
-            max_bid, min_ask = edge_price_bounds(s_t, self.cfg.maker_fee, self.cfg.min_edge_bps)
+            max_bid, min_ask = edge_price_bounds(s_t, self.cfg.maker_fee, eff_min_edge_bps)
             if edge_mode == "both" or not short_pos:
                 bid_px = min(bid_px, round_down_tick(max_bid, spec.tick_size))
             elif self.cfg.exit_min_edge_bps is not None:
@@ -275,9 +356,9 @@ class AvellanedaStoikovQuoter:
         # 7. Sizing, macro/toxicity scaling, and hard inventory caps
         eff_size_mult = macro.size_mult * (
             self.cfg.toxicity_size_mult if signal.toxic else 1.0
-        )
-        base_qty = (self.cfg.base_order_notional_usd * eff_size_mult) / s_t
-        max_inv_base = self.cfg.max_notional_usd / s_t
+        ) * (self.cfg.vol_gate_size_mult if vol_gate_active else 1.0)
+        base_qty = (eff_base_notional * eff_size_mult) / s_t
+        max_inv_base = eff_max_notional / s_t
 
         reasons: list[str] = [macro.risk_mode]
         if signal.toxic:
@@ -291,6 +372,13 @@ class AvellanedaStoikovQuoter:
 
         bid_qty = round_qty_step(raw_bid_qty, spec.step_size, spec.min_qty)
         ask_qty = round_qty_step(raw_ask_qty, spec.step_size, spec.min_qty)
+
+        if vol_gate_active:
+            reasons.append("VOL_RO")
+            if not short_pos:
+                bid_qty = 0.0
+            if not long_pos:
+                ask_qty = 0.0
 
         if self.cfg.toxic_reduce_only and signal.toxic:
             reasons.append("REDUCE_ONLY")
@@ -357,10 +445,11 @@ class AvellanedaStoikovQuoter:
         edge_mode = self.cfg.resolved_edge_mode
         if edge_mode in {"both", "entry_only"} and math.isfinite(book.mid) and book.mid > 0:
             spec_e = self._get_spec(new_quote.symbol)
+            eff_me = spec_e.min_edge_bps if spec_e.min_edge_bps is not None else self.cfg.min_edge_bps
             is_material = (abs(position) * book.mid) >= self.cfg.dust_notional_usd if self.cfg.dust_notional_usd > 0 else True
             long_pos = is_material and position > spec_e.min_qty * 0.5
             short_pos = is_material and position < -spec_e.min_qty * 0.5
-            max_bid, min_ask = edge_price_bounds(book.mid, self.cfg.maker_fee, self.cfg.min_edge_bps)
+            max_bid, min_ask = edge_price_bounds(book.mid, self.cfg.maker_fee, eff_me)
             if (edge_mode == "both" or not short_pos) and prev.bid_px is not None:
                 if not meets_side_edge(prev.bid_px, max_bid, buy=True, mid=book.mid):
                     return True
@@ -384,10 +473,12 @@ class AvellanedaStoikovQuoter:
         if bid_shifted or ask_shifted:
             return True
 
-        # Size changed materially (e.g., macro CAUTION or toxicity sizing shift)
-        if abs(new_quote.bid_qty - prev.bid_qty) > spec.step_size * 0.5:
+        # Size changed materially (respect resize threshold so small jitter keeps queue priority)
+        bid_thresh = max(spec.step_size * 0.5, self.cfg.min_requote_qty_frac * max(prev.bid_qty, new_quote.bid_qty))
+        ask_thresh = max(spec.step_size * 0.5, self.cfg.min_requote_qty_frac * max(prev.ask_qty, new_quote.ask_qty))
+        if abs(new_quote.bid_qty - prev.bid_qty) > bid_thresh:
             return True
-        if abs(new_quote.ask_qty - prev.ask_qty) > spec.step_size * 0.5:
+        if abs(new_quote.ask_qty - prev.ask_qty) > ask_thresh:
             return True
 
         # Periodic heartbeat refresh

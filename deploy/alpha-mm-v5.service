@@ -1,0 +1,19 @@
+[Unit]
+Description=Alpha-MM v5 Paper Trading (vol gate, NEAR candidate, 5 record-only pairs)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/alpha-mm-v5
+EnvironmentFile=-/home/ubuntu/alpha-mm-v5/.env
+# Replace 127.0.0.1 with your Tailscale IP if viewing remotely
+ExecStart=/home/ubuntu/alpha-mm-v5/.venv/bin/python scripts/run_live_paper.py --config config/v5.yaml --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

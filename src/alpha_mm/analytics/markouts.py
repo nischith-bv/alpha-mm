@@ -181,6 +181,7 @@ class MarkoutTracker:
             ),
         )
         fill_row_id = int(cur.lastrowid)
+        self._last_fill_row_id = fill_row_id
         self._mark_write()
 
         # 4. Schedule markout checks for each horizon
@@ -307,6 +308,43 @@ class MarkoutTracker:
             },
         }
 
+    def record_fill_context(
+        self,
+        *,
+        fill_row_id: int | None = None,
+        order_id: str = "",
+        symbol: str = "",
+        ts_fill_ns: int = 0,
+        role: str,
+        sigma_bps: float,
+        alpha_bps: float,
+        vol_gate_active: bool,
+        fast_ret_10s_bps: float,
+        pos_before_usd: float,
+    ) -> None:
+        """Persist rich diagnostic context for a fill without changing the fills table."""
+        self._conn.execute(
+            """
+            INSERT INTO fill_context (
+                fill_row_id, symbol, order_id, ts_fill_ns, role,
+                sigma_bps, alpha_bps, vol_gate_active, fast_ret_10s_bps, pos_before_usd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                fill_row_id,
+                symbol,
+                order_id,
+                ts_fill_ns,
+                role,
+                float(sigma_bps),
+                float(alpha_bps),
+                int(bool(vol_gate_active)),
+                float(fast_ret_10s_bps),
+                float(pos_before_usd),
+            ),
+        )
+        self._mark_write()
+
     def flush(self) -> None:
         self._conn.commit()
         self._uncommitted_writes = 0
@@ -353,6 +391,19 @@ class MarkoutTracker:
                 markout_1s_bps REAL,
                 markout_5s_bps REAL,
                 markout_30s_bps REAL
+            );
+            CREATE TABLE IF NOT EXISTS fill_context (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fill_row_id INTEGER,
+                symbol TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                ts_fill_ns INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                sigma_bps REAL NOT NULL,
+                alpha_bps REAL NOT NULL,
+                vol_gate_active INTEGER NOT NULL,
+                fast_ret_10s_bps REAL NOT NULL,
+                pos_before_usd REAL NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts

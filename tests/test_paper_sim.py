@@ -129,7 +129,8 @@ def test_fifo_queue_depletion_and_is_buyer_maker_direction() -> None:
 
 @pytest.mark.parametrize("side", ["BUY", "SELL"])
 def test_print_through_respects_direction_queue_and_volume(side) -> None:
-    sim = PaperExecutionEngine(PaperSimConfig(latency_ms=0.0))
+    # Explicit legacy queue-bounded mode (strict_print_through_fill=False)
+    sim = PaperExecutionEngine(PaperSimConfig(latency_ms=0.0, strict_print_through_fill=False))
     sim.on_book(_make_book(0, bids=[(100.0, 2.0)], asks=[(100.2, 2.0)]))
     sim.submit_quotes(_make_quotes(0, bid_px=100.0, ask_px=100.2, bid_qty=3.0, ask_qty=3.0))
 
@@ -138,7 +139,6 @@ def test_print_through_respects_direction_queue_and_volume(side) -> None:
     assert sim.on_trade(_make_trade(10, through_px, 10, not buyer_maker)) == []
     assert sim.get_active_orders("SOLUSDT")[side].queue_ahead == pytest.approx(2)
 
-    # The first print only reduces the estimated queue.
     assert sim.on_trade(_make_trade(20, through_px, 1, buyer_maker)) == []
     fills = sim.on_trade(_make_trade(30, through_px, 1.5, buyer_maker))
     assert len(fills) == 1
@@ -149,6 +149,27 @@ def test_print_through_respects_direction_queue_and_volume(side) -> None:
 
     fills = sim.on_trade(_make_trade(40, through_px, 10, buyer_maker))
     assert fills[0].qty == pytest.approx(2.5)
+    assert sim.get_active_orders("SOLUSDT")[side] is None
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_strict_print_through_fills_within_position_cap(side) -> None:
+    # Default fixed CLOB rule: strict print-through fills remaining qty within cap
+    sim = PaperExecutionEngine(
+        PaperSimConfig(latency_ms=0.0, strict_print_through_fill=True, max_position_notional_usd=150.0)
+    )
+    sim.on_book(_make_book(0, bids=[(100.0, 50.0)], asks=[(100.2, 50.0)]))
+    sim.submit_quotes(_make_quotes(0, bid_px=100.0, ask_px=100.2, bid_qty=3.0, ask_qty=3.0))
+
+    through_px = 99.9 if side == "BUY" else 100.3
+    buyer_maker = side == "BUY"
+    # Wrong-side trade must NOT fill even if strictly through
+    assert sim.on_trade(_make_trade(5, through_px, 1.0, not buyer_maker)) == []
+    # Same-side strict print-through clears queue and fills capped at $150 / $100.1 mid
+    fills = sim.on_trade(_make_trade(10, through_px, 0.1, buyer_maker))
+    assert len(fills) == 1
+    assert fills[0].side == side
+    assert fills[0].qty == pytest.approx(150.0 / 100.1, rel=1e-4)
     assert sim.get_active_orders("SOLUSDT")[side] is None
 
 
@@ -194,7 +215,8 @@ def test_async_adapter_conforms_to_execution_engine_protocol() -> None:
     asyncio.run(_run())
 
 def test_superseded_inflight_quote_is_not_activated() -> None:
-    sim = PaperExecutionEngine(PaperSimConfig(latency_ms=100.0))
+    # Opt-in legacy skip mode
+    sim = PaperExecutionEngine(PaperSimConfig(latency_ms=100.0, apply_actions_in_wire_order=False))
     sim.on_book(_make_book(0, bids=[(100.0, 5.0)], asks=[(100.1, 5.0)]))
     sim.submit_quotes(_make_quotes(0, bid_px=99.9, ask_px=None, bid_qty=1.0))
     sim.submit_quotes(_make_quotes(50, bid_px=99.8, ask_px=None, bid_qty=1.0))
@@ -206,6 +228,27 @@ def test_superseded_inflight_quote_is_not_activated() -> None:
     active = sim.get_active_orders("SOLUSDT")["BUY"]
     assert active is not None
     assert active.price == pytest.approx(99.8)
+
+
+def test_inflight_cancel_executes_in_wire_order_even_when_newer_quote_queued() -> None:
+    # Default fixed FIFO wire-order rule: cancel arriving at t=100ms cancels resting order
+    # even though a newer replacement quote was submitted at t=50ms (arriving at t=150ms).
+    sim = PaperExecutionEngine(PaperSimConfig(latency_ms=100.0, apply_actions_in_wire_order=True))
+    sim.on_book(_make_book(0, bids=[(100.0, 5.0)], asks=[(100.1, 5.0)]))
+    sim.submit_quotes(_make_quotes(0, bid_px=100.0, ask_px=None, bid_qty=1.0))
+    sim.advance_time(100 * NS_PER_MS)
+    assert sim.get_active_orders("SOLUSDT")["BUY"] is not None
+
+    # Cancel sent at t=110ms (effective t=210ms), then new quote sent at t=150ms (effective t=250ms)
+    sim.submit_quotes(_make_quotes(110, bid_px=None, ask_px=None, bid_qty=0.0))
+    sim.submit_quotes(_make_quotes(150, bid_px=99.9, ask_px=None, bid_qty=1.0))
+
+    sim.advance_time(210 * NS_PER_MS)
+    assert sim.get_active_orders("SOLUSDT")["BUY"] is None  # cancel executed on time!
+
+    sim.advance_time(250 * NS_PER_MS)
+    active = sim.get_active_orders("SOLUSDT")["BUY"]
+    assert active is not None and active.price == pytest.approx(99.9)
 def test_emergency_cancel_removes_active_orders_immediately() -> None:
     sim = PaperExecutionEngine(PaperSimConfig(latency_ms=0.0))
     sim.on_book(_make_book(0, bids=[(100.0, 5.0)], asks=[(100.1, 5.0)]))
